@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <url>
+    <loc>https://cosmopolitanclinic.et/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://cosmopolitanclinic.et/?lang=en"/>
+    <xhtml:link rel="alternate" hreflang="am" href="https://cosmopolitanclinic.et/?lang=am"/>
+    <xhtml:link rel="alternate" hreflang="om" href="https://cosmopolitanclinic.et/?lang=om"/>
+    <changefreq>weekly</changefreq>
+    <priority>1.0</priority>
+  </url>
+</urlset>

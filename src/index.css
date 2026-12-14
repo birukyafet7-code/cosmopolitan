@@ -1,0 +1,81 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  /* 60% Neutral & Light Clinical Canvas */
+  --clinic-canvas: #ffffff;
+  --clinic-canvas-tint: #f4f7fa;
+  --clinic-surface-soft: #eaf3fa;
+
+  /* 30% Structural Royal Blue (derived from logo #1172B0) */
+  --clinic-royal: #145596;
+  --clinic-royal-card: #1d62a6;
+  --clinic-royal-deep: #0b2240;
+
+  /* 10% Exact Sampled Logo Blue CTA Accent (#1172B0, WCAG AA 5.18:1 with white ink) */
+  --clinic-accent: #1172b0;
+  --clinic-accent-hover: #0d5d91;
+  --clinic-accent-ink: #ffffff;
+
+  /* Typography & Hairlines */
+  --clinic-ink: #0f2544;
+  --clinic-ink-muted: #575758;
+  --clinic-border: #dce7f3;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: 'Plus Jakarta Sans', 'Noto Sans Ethiopic', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    color: var(--clinic-ink);
+    background-color: var(--clinic-canvas);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--clinic-accent);
+    outline-offset: 2px;
+  }
+}
+
+@keyframes floatSlow {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+.animate-float-slow {
+  animation: floatSlow 3.5s ease-in-out infinite;
+}
+
+.animate-float-slow-delayed {
+  animation: floatSlow 3.5s ease-in-out infinite 1.75s;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      window.addEventListener(
+        'error',
+        function (e) {
+          var src = e.filename || '';
+          var stack = (e.error && e.error.stack) || '';
+          if (
+            (src.indexOf('chrome-extension://') === 0 ||
+              src.indexOf('moz-extension://') === 0 ||
+              stack.indexOf('chrome-extension://') !== -1) &&
+            String(e.message || '').indexOf('Cannot redefine property: ethereum') !== -1
+          ) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+        },
+        true
+      );
+    </script>
+    <script src="https://telegram.org/js/telegram-web-app.js" async></script>
+    <link rel="icon" type="image/png" href="/assets/aistudio/logo-stacked_af728ba0.png" />
+    <title>Cosmopolitan Internal Medicine Speciality Clinic | Addis Ababa</title>
+    <meta
+      name="description"
+      content="Open 24/7 in Kirkos, Addis Ababa. Diagnostic laboratory, internal medicine specialists, and Wafid &amp; Bahrain LMRA visa medical exams. Call +251 91 127 7655."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Cosmopolitan Internal Medicine Speciality Clinic" />
+    <meta
+      property="og:title"
+      content="Cosmopolitan Internal Medicine Speciality Clinic | Addis Ababa"
+    />
+    <meta
+      property="og:description"
+      content="Trusted diagnostic laboratory, internal medicine consultations, and Wafid / Bahrain LMRA overseas visa medical examinations near Bulgaria, Kirkos, Addis Ababa."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="Cosmopolitan Internal Medicine Speciality Clinic | Addis Ababa"
+    />
+    <meta
+      name="twitter:description"
+      content="Open 24/7 in Addis Ababa. Diagnostic lab, internal medicine specialists, and authorized Wafid / Bahrain LMRA visa medical exams."
+    />
+    <link rel="canonical" href="https://cosmopolitanclinic.et/" />
+    <link rel="alternate" hreflang="en" href="https://cosmopolitanclinic.et/?lang=en" />
+    <link rel="alternate" hreflang="am" href="https://cosmopolitanclinic.et/?lang=am" />
+    <link rel="alternate" hreflang="om" href="https://cosmopolitanclinic.et/?lang=om" />
+    <link rel="alternate" hreflang="x-default" href="https://cosmopolitanclinic.et/" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Noto+Sans+Ethiopic:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": ["MedicalClinic", "DiagnosticLab"],
+            "@id": "https://cosmopolitanclinic.et/#clinic",
+            "name": "Cosmopolitan Internal Medicine Speciality Clinic",
+            "alternateName": "Cosmopolitan Medical Center",
+            "slogan": "ለእርሶ እና ለቤተሰቦ ጤና! (Health for you and your family)",
+            "description": "Open 24/7 in Kirkos, Addis Ababa. Diagnostic laboratory, internal medicine consultations, sub-specialty clinics, and Wafid (GCC) & Kingdom of Bahrain LMRA visa medical examinations.",
+            "url": "https://cosmopolitanclinic.et/",
+            "logo": "https://cosmopolitanclinic.et/assets/aistudio/logo-stacked_af728ba0.png",
+            "telephone": ["+251911277655", "+251977887755"],
+            "email": "cosmopolitan.addis.01@gmail.com",
+            "sameAs": ["https://t.me/cosmopolitanmedical"],
+            "address": {
+              "@type": "PostalAddress",
+              "streetAddress": "Bulgaria area, next to St. Michael Church, Kirkos Sub-city, Woreda 06 (Plus Code: XPWV+HPF)",
+              "addressLocality": "Addis Ababa",
+              "addressRegion": "Addis Ababa",
+              "addressCountry": "ET"
+            },
+            "geo": {
+              "@type": "GeoCoordinates",
+              "latitude": 8.9964,
+              "longitude": 38.7443
+            },
+            "openingHoursSpecification": [
+              {
+                "@type": "OpeningHoursSpecification",
+                "dayOfWeek": [
+                  "Monday",
+                  "Tuesday",
+                  "Wednesday",
+                  "Thursday",
+                  "Friday",
+                  "Saturday",
+                  "Sunday"
+                ],
+                "opens": "00:00",
+                "closes": "23:59"
+              }
+            ],
+            "hasCredential": [
+              {
+                "@type": "EducationalOccupationalCredential",
+                "credentialCategory": "Medical Accreditation",
+                "name": "Wafid (GCC) Approved Medical Center"
+              },
+              {
+                "@type": "EducationalOccupationalCredential",
+                "credentialCategory": "Medical Accreditation",
+                "name": "Kingdom of Bahrain LMRA Authorized Health Centre"
+              }
+            ],
+            "amenityFeature": [
+              {
+                "@type": "LocationFeatureSpecification",
+                "name": "Wheelchair-accessible entrance and restroom",
+                "value": true
+              }
+            ],
+            "medicalSpecialty": [
+              "InternalMedicine",
+              "Cardiovascular",
+              "Endocrine",
+              "Hematologic",
+              "InfectiousDisease",
+              "Renal",
+              "Oncologic",
+              "Neurologic"
+            ],
+            "availableService": [
+              {"@type": "MedicalTest", "name": "Diagnostic Laboratory"},
+              {"@type": "MedicalTherapy", "name": "Internal Medicine"},
+              {"@type": "MedicalTest", "name": "Wafid & Visa Medical Exams (Saudi Arabia, UAE, Bahrain, Qatar, Kuwait, Oman)"},
+              {"@type": "MedicalTest", "name": "Imaging & Screening"}
+            ]
+          },
+          {
+            "@type": "FAQPage",
+            "@id": "https://cosmopolitanclinic.et/#faq",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Where is Cosmopolitan Internal Medicine Speciality Clinic located?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "We are located in the Bulgaria area, next to St. Michael Church, Kirkos Sub-city, Woreda 06, Addis Ababa (Plus Code: XPWV+HPF). Wheelchair-accessible entrance and restroom are available."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Is the clinic approved for Wafid (GCC) and Kingdom of Bahrain LMRA medical exams?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Cosmopolitan Internal Medicine Speciality Clinic is both a Wafid (GCC) Approved Medical Center and a Kingdom of Bahrain LMRA Authorized Health Centre."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "What documents do I need to bring for a Gulf employment visa medical?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Always bring your original valid passport, your printed Wafid slip, passport photocopies, and passport-size photographs. Confirm photo quantity and country-specific additions by calling +251 91 127 7655 or messaging @cosmopolitanmedical."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Do I need an appointment for diagnostic lab tests or internal medicine consultations?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "We are open 24/7 and welcome walk-in patients, especially for urgent needs. However, booking an appointment online or via Telegram is recommended for specialist consultations and visa medicals to minimize waiting time."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Are you open 24/7, including nights, weekends, and holidays?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes, the clinic is open 24/7. Scheduled specialist and visa-medical appointment slots operate within confirmed clinic hours. For emergencies, come in or call +251 91 127 7655 immediately."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How do I receive my laboratory or visa medical results?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Results are reviewed by our clinical team and collected in person at the clinic (or transmitted directly through the official Wafid/LMRA portal for visa medicals). We never send confidential medical diagnoses over unverified messaging."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Is my personal and medical information kept private?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. We collect only the minimum details needed to schedule your visit and never share patient records without explicit legal or clinical authorization."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can I book or manage my appointment through Telegram?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Message @cosmopolitanmedical on Telegram to launch our trilingual booking bot and Mini App, receive visit reminders, or speak with reception."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"><!--app-html--></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

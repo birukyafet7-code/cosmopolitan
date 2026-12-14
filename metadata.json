@@ -1,0 +1,6 @@
+{
+  "name": "Cosmopolitan Internal Medicine Speciality Clinic",
+  "description": "Trusted internal medicine, diagnostic laboratory, and Wafid / Bahrain LMRA overseas visa medical clinic in Addis Ababa, Ethiopia. Open 24/7.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

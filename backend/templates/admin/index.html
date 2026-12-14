@@ -1,0 +1,54 @@
+{% extends "admin/index.html" %}
+{% load reception_stats %}
+
+{% block content %}
+{% get_reception_dashboard_metrics as metrics %}
+<div style="background:#F3F8FC;border:1px solid #DCE7F3;border-radius:10px;padding:16px 20px;margin-bottom:20px;">
+  <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;">
+    <div>
+      <h2 style="margin:0;color:#0F2544;font-size:16px;font-weight:700;">
+        Reception Daily Overview — {{ metrics.today_iso }} ({{ metrics.today_ethiopian }})
+      </h2>
+      <p style="margin:4px 0 0;color:#575758;font-size:12px;">
+        Africa/Addis_Ababa time · Passport numbers are encrypted at rest and masked in lists.
+      </p>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:8px;">
+      <a href="{% url 'admin:clinic_appointment_changelist' %}?appointment_date__exact={{ metrics.today_iso }}"
+         style="background:#1172B0;color:#fff;padding:7px 12px;border-radius:6px;text-decoration:none;font-size:12px;font-weight:600;">
+        Today's Schedule ({{ metrics.today_total }})
+      </a>
+      <a href="{% url 'admin:clinic_appointment_changelist' %}?status__exact=pending"
+         style="background:#145596;color:#fff;padding:7px 12px;border-radius:6px;text-decoration:none;font-size:12px;font-weight:600;">
+        Pending Confirmation ({{ metrics.upcoming_pending_all }})
+      </a>
+      <a href="{% url 'admin:clinic_appointment_changelist' %}?booking_type__exact=visa"
+         style="background:#fff;color:#1172B0;border:1px solid #1172B0;padding:6px 12px;border-radius:6px;text-decoration:none;font-size:12px;font-weight:600;">
+        Visa Medical Queue
+      </a>
+    </div>
+  </div>
+
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;">
+    <div style="background:#fff;border:1px solid #DCE7F3;border-radius:8px;padding:10px 12px;">
+      <div style="font-size:11px;color:#575758;">Today's Active Bookings</div>
+      <div style="font-size:20px;font-weight:700;color:#0F2544;">{{ metrics.today_total }}</div>
+    </div>
+    <div style="background:#fff;border:1px solid #DCE7F3;border-radius:8px;padding:10px 12px;">
+      <div style="font-size:11px;color:#575758;">Today Visa Medicals</div>
+      <div style="font-size:20px;font-weight:700;color:#1172B0;">{{ metrics.today_visa }}</div>
+    </div>
+    <div style="background:#fff;border:1px solid #DCE7F3;border-radius:8px;padding:10px 12px;">
+      <div style="font-size:11px;color:#575758;">Failed Reminders</div>
+      <div style="font-size:20px;font-weight:700;color:{% if metrics.failed_reminders %}#b91c1c{% else %}#15803d{% endif %};">{{ metrics.failed_reminders }}</div>
+    </div>
+    <div style="background:#fff;border:1px solid #DCE7F3;border-radius:8px;padding:10px 12px;">
+      <div style="font-size:11px;color:#575758;">[CONFIRM] Items Pending</div>
+      <div style="font-size:13px;font-weight:600;color:#0F2544;margin-top:4px;">
+        Doctors: {{ metrics.placeholder_doctors }} · Countries: {{ metrics.unverified_destinations }}
+      </div>
+    </div>
+  </div>
+</div>
+{{ block.super }}
+{% endblock %}
