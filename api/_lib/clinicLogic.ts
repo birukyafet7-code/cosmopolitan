@@ -148,124 +148,42 @@ export interface AvailabilitySlotItem {
   remaining: number;
 }
 
-export async function computeAvailability(
+export interface DoctorDisplayInfo {
+  slug: string;
+  full_name_en: string;
+  full_name_am: string;
+  full_name_om: string;
+}
+
+export async function fetchDoctorDisplayMap(
   supabase: SupabaseClient,
-  dateIso: string,
-  doctorSlug?: string,
-): Promise<{
-  date: string;
-  ethiopian_date: EthiopianDateInfo;
-  is_closed: boolean;
-  closed_reason: string;
-  slots: AvailabilitySlotItem[];
-}> {
-  const ethDate = gregorianIsoToEthiopian(dateIso);
-  const {dateIso: todayIso, timeStr: nowTime} = addisNowParts();
+  slugs: Array<string | null | undefined>,
+): Promise<Map<string, DoctorDisplayInfo>> {
+  const uniqueSlugs = Array.from(
+    new Set(slugs.map((s) => String(s || '').trim()).filter(Boolean)),
+  );
+  const map = new Map<string, DoctorDisplayInfo>();
+  if (uniqueSlugs.length === 0) return map;
 
-  if (dateIso < todayIso) {
-    return {
-      date: dateIso,
-      ethiopian_date: ethDate,
-      is_closed: true,
-      closed_reason: 'Selected date is in the past.',
-      slots: [],
-    };
+  const {data} = await supabase
+    .from('clinic_doctors')
+    .select('slug, full_name_en, full_name_am, full_name_om')
+    .in('slug', uniqueSlugs);
+
+  for (const doc of (data || []) as DoctorDisplayInfo[]) {
+    map.set(doc.slug, doc);
   }
+  return map;
+}
 
-  const {data: closedRow} = await supabase
-    .from('clinic_closed_dates')
-    .select('reason, is_closed')
-    .eq('date', dateIso)
-    .maybeSingle();
-
-  if (closedRow?.is_closed) {
-    return {
-      date: dateIso,
-      ethiopian_date: ethDate,
-      is_closed: true,
-      closed_reason: closedRow.reason || 'Clinic closed for this date.',
-      slots: [],
-    };
-  }
-
-  const weekday = isoWeekdayMondayZero(dateIso);
-  let rulesQuery = supabase
-    .from('clinic_availability_rules')
-    .select('doctor_slug, start_time, end_time, slot_minutes, max_concurrent')
-    .eq('weekday', weekday)
-    .eq('is_active', true);
-
-  if (doctorSlug && doctorSlug !== 'any') {
-    rulesQuery = rulesQuery.or(`doctor_slug.eq.${doctorSlug},doctor_slug.is.null`);
-  } else {
-    rulesQuery = rulesQuery.is('doctor_slug', null);
-  }
-
-  const {data: rulesData} = await rulesQuery;
-  const rules =
-    doctorSlug && doctorSlug !== 'any'
-      ? (rulesData || []).filter((r) => r.doctor_slug === doctorSlug).length > 0
-        ? (rulesData || []).filter((r) => r.doctor_slug === doctorSlug)
-        : (rulesData || []).filter((r) => r.doctor_slug === null)
-      : rulesData || [];
-
-  const effectiveRules =
-    rules.length > 0
-      ? rules
-      : [{start_time: '09:00:00', end_time: '16:30:00', slot_minutes: 30, max_concurrent: 4}];
-
-  let apptsQuery = supabase
-    .from('clinic_appointments')
-    .select('start_time')
-    .eq('appointment_date', dateIso)
-    .in('status', ['pending', 'confirmed', 'completed']);
-
-  if (doctorSlug && doctorSlug !== 'any') {
-    apptsQuery = apptsQuery.eq('doctor_slug', doctorSlug);
-  }
-
-  const {data: bookedRows} = await apptsQuery;
-  const bookedCounts = new Map<string, number>();
-  for (const row of bookedRows || []) {
-    const t = String(row.start_time).slice(0, 5);
-    bookedCounts.set(t, (bookedCounts.get(t) || 0) + 1);
-  }
-
-  const slotsMap = new Map<string, AvailabilitySlotItem>();
-
-  for (const rule of effectiveRules) {
-    const startMin = toMinutes(String(rule.start_time));
-    const endMin = toMinutes(String(rule.end_time));
-    const step = Math.max(15, Number(rule.slot_minutes) || 30);
-    const maxCap = Math.max(1, Number(rule.max_concurrent) || 4);
-
-    for (let cursor = startMin; cursor + step <= endMin; cursor += step) {
-      const hh = String(Math.floor(cursor / 60)).padStart(2, '0');
-      const mm = String(cursor % 60).padStart(2, '0');
-      const slotStr = `${hh}:${mm}`;
-      if (dateIso === todayIso && slotStr <= nowTime) continue;
-
-      const used = bookedCounts.get(slotStr) || 0;
-      const remaining = Math.max(0, maxCap - used);
-      const existing = slotsMap.get(slotStr);
-      if (!existing || remaining > existing.remaining) {
-        slotsMap.set(slotStr, {
-          time: slotStr,
-          available: remaining > 0,
-          remaining,
-        });
-      }
-    }
-  }
-
-  const slots = Array.from(slotsMap.values()).sort((a, b) => a.time.localeCompare(b.time));
-  return {
-    date: dateIso,
-    ethiopian_date: ethDate,
-    is_closed: false,
-    closed_reason: '',
-    slots,
-  };
+function pickLocalizedDoctorName(
+  doctorInfo: Partial<DoctorDisplayInfo> | null | undefined,
+  lang: string,
+): string | null {
+  if (!doctorInfo) return null;
+  if (lang === 'am') return doctorInfo.full_name_am || doctorInfo.full_name_en || null;
+  if (lang === 'om') return doctorInfo.full_name_om || doctorInfo.full_name_en || null;
+  return doctorInfo.full_name_en || null;
 }
 
 export interface VerifiedTelegramUser {
@@ -329,8 +247,11 @@ export function verifyTelegramInitData(initData: string): VerifiedTelegramUser |
 export function serializeAppointment(
   row: Record<string, unknown>,
   manageToken?: string,
+  doctorInfo?: Partial<DoctorDisplayInfo> | null,
 ): Record<string, unknown> {
   const dateStr = String(row.appointment_date || '');
+  const lang = String(row.preferred_language || 'en');
+  const doctorName = pickLocalizedDoctorName(doctorInfo, lang);
   return {
     reference_code: row.reference_code,
     booking_type: row.booking_type,
@@ -344,29 +265,44 @@ export function serializeAppointment(
     service_slug: row.service_slug || null,
     specialty_slug: row.specialty_slug || null,
     doctor_slug: row.doctor_slug || null,
+    doctor_name: doctorName,
+    doctor_name_en: doctorInfo?.full_name_en || null,
+    doctor_name_am: doctorInfo?.full_name_am || null,
+    doctor_name_om: doctorInfo?.full_name_om || null,
     notes: row.notes || '',
     created_at: row.created_at,
     ...(manageToken ? {manage_token: manageToken} : {}),
   };
 }
 
-export async function notifyTelegramBooking(row: Record<string, unknown>): Promise<void> {
+export async function notifyTelegramBooking(
+  row: Record<string, unknown>,
+  doctorInfo?: Partial<DoctorDisplayInfo> | null,
+): Promise<void> {
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   if (!botToken) return;
 
   const staffChatId = (process.env.TELEGRAM_STAFF_CHAT_ID || '').trim();
   const patientChatId = String(row.telegram_chat_id || '').trim();
+  const lang = String(row.preferred_language || 'en');
+  const startTime = String(row.start_time || '').slice(0, 5);
+  const doctorDisplay =
+    pickLocalizedDoctorName(doctorInfo, lang) ||
+    doctorInfo?.full_name_en ||
+    (row.doctor_slug ? String(row.doctor_slug) : '');
 
   const tasks: Promise<unknown>[] = [];
 
   if (patientChatId) {
-    const lang = String(row.preferred_language || 'en');
+    const doctorLineAm = doctorDisplay ? `\n👨‍⚕️ ሀኪም: ${doctorDisplay}` : '';
+    const doctorLineOm = doctorDisplay ? `\n👨‍⚕️ Hakiima: ${doctorDisplay}` : '';
+    const doctorLineEn = doctorDisplay ? `\n👨‍⚕️ Doctor: ${doctorDisplay}` : '';
     const msg =
       lang === 'am'
-        ? `✅ *ቀጠሮዎ ተመዝግቧል*\nመለያ: \`${row.reference_code}\`\nቀን: ${row.appointment_date} · ${row.start_time}\n📍 ቡልጋሪያ አካባቢ፣ ከቅዱስ ሚካኤል ቤተክርስቲያን ጎን`
+        ? `✅ *ቀጠሮዎ ተረጋግጧል*\nመለያ: \`${row.reference_code}\`${doctorLineAm}\n📅 ቀን: ${row.appointment_date} · ${startTime}\n📍 ቡልጋሪያ አካባቢ፣ ከቅዱስ ሚካኤል ቤተክርስቲያን ጎን`
         : lang === 'om'
-          ? `✅ *Beellamni Keessan Galmaa’eera*\nWabii: \`${row.reference_code}\`\nGuyyaa: ${row.appointment_date} · ${row.start_time}\n📍 Naannoo Bulgaariyaa, cinaa Bataskaana Qiddus Mikaa’el`
-          : `✅ *Appointment Confirmed*\nRef: \`${row.reference_code}\`\nDate: ${row.appointment_date} · ${row.start_time}\n📍 Bulgaria area, next to St. Michael Church`;
+          ? `✅ *Beellamni Keessan Mirkanaa’eera*\nWabii: \`${row.reference_code}\`${doctorLineOm}\n📅 Guyyaa: ${row.appointment_date} · ${startTime}\n📍 Naannoo Bulgaariyaa, cinaa Bataskaana Qiddus Mikaa’el`
+          : `✅ *Appointment Confirmed*\nRef: \`${row.reference_code}\`${doctorLineEn}\n📅 Date: ${row.appointment_date} · ${startTime}\n📍 Bulgaria area, next to St. Michael Church`;
     tasks.push(
       fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
         method: 'POST',
@@ -377,11 +313,17 @@ export async function notifyTelegramBooking(row: Record<string, unknown>): Promi
   }
 
   if (staffChatId) {
+    const staffDoctorLine = doctorInfo?.full_name_en
+      ? `\nDoctor: ${doctorInfo.full_name_en}`
+      : row.doctor_slug
+        ? `\nDoctor: ${row.doctor_slug}`
+        : '';
     const alert =
-      `📅 *New Online Booking*\n` +
+      `📅 *Confirmed Online Booking*\n` +
       `Ref: \`${row.reference_code}\`\n` +
       `Patient: ${row.patient_name} (${row.patient_phone})\n` +
-      `Type: ${row.booking_type} · ${row.appointment_date} at ${row.start_time}`;
+      `Type: ${row.booking_type} · ${row.appointment_date} at ${startTime}` +
+      staffDoctorLine;
     tasks.push(
       fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
         method: 'POST',
