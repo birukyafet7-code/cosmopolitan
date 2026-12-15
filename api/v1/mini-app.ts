@@ -7,6 +7,9 @@ import {
   fetchDoctorDisplayMap,
   isValidIsoDate,
   isValidTimeSlot,
+  linkTelegramChatToUsername,
+  notifyTelegramCancellation,
+  notifyTelegramReschedule,
   serializeAppointment,
   verifyTelegramInitData,
 } from '../_lib/clinicLogic.js';
@@ -32,6 +35,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       const tgUser = verifyTelegramInitData(initData);
       if (!tgUser) {
         return res.status(401).json({detail: 'Invalid Telegram Mini App authentication data.'});
+      }
+
+      if (tgUser.username) {
+        await linkTelegramChatToUsername(supabase, tgUser.username, String(tgUser.user_id));
       }
 
       const {data: rows} = await supabase
@@ -64,6 +71,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     const tgUser = verifyTelegramInitData(initData);
     if (!tgUser) {
       return res.status(401).json({detail: 'Telegram Mini App authentication required.'});
+    }
+
+    if (tgUser.username) {
+      await linkTelegramChatToUsername(supabase, tgUser.username, String(tgUser.user_id));
     }
 
     if (req.method === 'GET') {
@@ -159,6 +170,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         }
         return res.status(400).json({detail: error.message});
       }
+
+      await notifyTelegramReschedule(updated as Record<string, unknown>, assignedDoctor, 'patient');
+
       return res
         .status(200)
         .json(serializeAppointment(updated as Record<string, unknown>, undefined, assignedDoctor));
@@ -196,6 +210,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         .select('*')
         .single();
       if (error) return res.status(400).json({detail: error.message});
+
+      await notifyTelegramCancellation(updated as Record<string, unknown>, reason, {
+        actor: 'patient',
+        notifyStaff: true,
+      });
+
       return res
         .status(200)
         .json(serializeAppointment(updated as Record<string, unknown>, undefined, currentDoctorInfo));
