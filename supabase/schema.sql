@@ -2,6 +2,7 @@
 -- Run this script once in Supabase Dashboard -> SQL Editor.
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE EXTENSION IF NOT EXISTS btree_gist;
 
 -- 1. Core Clinic Catalog
 CREATE TABLE IF NOT EXISTS public.clinic_services (
@@ -64,6 +65,65 @@ CREATE TABLE IF NOT EXISTS public.clinic_closed_dates (
   is_closed boolean NOT NULL DEFAULT true
 );
 
+CREATE TABLE IF NOT EXISTS public.clinic_doctor_services (
+  doctor_slug text NOT NULL REFERENCES public.clinic_doctors(slug) ON DELETE CASCADE,
+  service_slug text NOT NULL REFERENCES public.clinic_services(slug) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (doctor_slug, service_slug)
+);
+
+CREATE INDEX IF NOT EXISTS idx_clinic_doctor_services_service
+  ON public.clinic_doctor_services (service_slug, doctor_slug);
+
+CREATE TABLE IF NOT EXISTS public.clinic_doctor_breaks (
+  id bigserial PRIMARY KEY,
+  doctor_slug text REFERENCES public.clinic_doctors(slug) ON DELETE CASCADE,
+  weekday integer NOT NULL CHECK (weekday >= 0 AND weekday <= 6), -- 0 = Monday ... 6 = Sunday
+  start_time time NOT NULL,
+  end_time time NOT NULL,
+  label text NOT NULL DEFAULT 'Lunch / Break',
+  is_active boolean NOT NULL DEFAULT true,
+  CHECK (end_time > start_time)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_clinic_doctor_breaks_doctor
+  ON public.clinic_doctor_breaks (doctor_slug, weekday, start_time, end_time)
+  WHERE doctor_slug IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_clinic_doctor_breaks_global
+  ON public.clinic_doctor_breaks (weekday, start_time, end_time)
+  WHERE doctor_slug IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_clinic_doctor_breaks_lookup
+  ON public.clinic_doctor_breaks (weekday, is_active, doctor_slug);
+
+CREATE TABLE IF NOT EXISTS public.clinic_doctor_time_off (
+  id bigserial PRIMARY KEY,
+  doctor_slug text NOT NULL REFERENCES public.clinic_doctors(slug) ON DELETE CASCADE,
+  off_date date NOT NULL,
+  start_time time,
+  end_time time,
+  reason text NOT NULL DEFAULT 'Time Off',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (
+    (start_time IS NULL AND end_time IS NULL)
+    OR (start_time IS NOT NULL AND end_time IS NOT NULL AND end_time > start_time)
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_clinic_doctor_time_off_lookup
+  ON public.clinic_doctor_time_off (off_date, doctor_slug);
+
+CREATE TABLE IF NOT EXISTS public.clinic_settings (
+  id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  assignment_strategy text NOT NULL DEFAULT 'least_busy'
+    CHECK (assignment_strategy IN ('least_busy', 'round_robin', 'earliest_free')),
+  min_notice_minutes integer NOT NULL DEFAULT 120 CHECK (min_notice_minutes >= 0),
+  cancel_cutoff_minutes integer NOT NULL DEFAULT 120 CHECK (cancel_cutoff_minutes >= 0),
+  last_assigned_doctor_slug text REFERENCES public.clinic_doctors(slug) ON DELETE SET NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- 2. Staff Accounts (linked to Supabase Auth users)
 CREATE TABLE IF NOT EXISTS public.clinic_staff_users (
   user_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -84,7 +144,7 @@ CREATE TABLE IF NOT EXISTS public.clinic_appointments (
   appointment_date date NOT NULL,
   start_time text NOT NULL,
   end_time text NOT NULL,
-  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'completed', 'cancelled', 'no_show')),
+  status text NOT NULL DEFAULT 'confirmed' CHECK (status IN ('pending', 'confirmed', 'completed', 'cancelled', 'no_show')),
   patient_name text NOT NULL,
   patient_phone text NOT NULL,
   patient_email text NOT NULL DEFAULT '',
@@ -113,6 +173,66 @@ CREATE INDEX IF NOT EXISTS idx_clinic_appointments_telegram
   ON public.clinic_appointments (telegram_chat_id, appointment_date)
   WHERE telegram_chat_id <> '';
 
+CREATE INDEX IF NOT EXISTS idx_clinic_appointments_doctor_date_status
+  ON public.clinic_appointments (doctor_slug, appointment_date, status)
+  WHERE doctor_slug IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION public.clinic_appt_tsrange(
+  p_date date,
+  p_start text,
+  p_end text
+)
+RETURNS tsrange
+LANGUAGE sql
+IMMUTABLE
+STRICT
+AS $$
+  SELECT tsrange(
+    p_date::timestamp + make_time(
+      split_part(p_start, ':', 1)::integer,
+      substring(split_part(p_start, ':', 2) FROM 1 FOR 2)::integer,
+      0
+    ),
+    p_date::timestamp + make_time(
+      split_part(p_end, ':', 1)::integer,
+      substring(split_part(p_end, ':', 2) FROM 1 FOR 2)::integer,
+      0
+    ) + CASE
+      WHEN make_time(
+             split_part(p_end, ':', 1)::integer,
+             substring(split_part(p_end, ':', 2) FROM 1 FOR 2)::integer,
+             0
+           ) <= make_time(
+             split_part(p_start, ':', 1)::integer,
+             substring(split_part(p_start, ':', 2) FROM 1 FOR 2)::integer,
+             0
+           )
+      THEN interval '1 day'
+      ELSE interval '0 days'
+    END,
+    '[)'
+  );
+$$;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conname = 'excl_clinic_appointments_doctor_overlap'
+      AND conrelid = 'public.clinic_appointments'::regclass
+  ) THEN
+    ALTER TABLE public.clinic_appointments
+      ADD CONSTRAINT excl_clinic_appointments_doctor_overlap
+      EXCLUDE USING gist (
+        doctor_slug WITH =,
+        public.clinic_appt_tsrange(appointment_date, start_time, end_time) WITH &&
+      )
+      WHERE (doctor_slug IS NOT NULL AND status IN ('pending', 'confirmed'));
+  END IF;
+END
+$$;
+
 -- Auto-update updated_at
 CREATE OR REPLACE FUNCTION public.touch_clinic_appointment_updated_at()
 RETURNS trigger
@@ -130,7 +250,7 @@ CREATE TRIGGER trg_clinic_appointments_updated_at
   FOR EACH ROW
   EXECUTE FUNCTION public.touch_clinic_appointment_updated_at();
 
--- Atomic booking helper (prevents race-condition double booking via advisory transaction lock)
+-- Atomic booking helper (prevents race-condition double booking via per-doctor advisory lock + tsrange exclusion constraint)
 CREATE OR REPLACE FUNCTION public.create_clinic_appointment(
   p_reference_code text,
   p_booking_type text,
@@ -151,26 +271,47 @@ CREATE OR REPLACE FUNCTION public.create_clinic_appointment(
   p_manage_token_hash text,
   p_manage_token_expires_at timestamptz,
   p_source text,
-  p_max_concurrent integer DEFAULT 4
+  p_max_concurrent integer DEFAULT NULL
 )
 RETURNS public.clinic_appointments
 LANGUAGE plpgsql
 SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
-  v_active_count integer;
   v_row public.clinic_appointments;
+  v_req_range tsrange;
+  v_is_bookable boolean;
 BEGIN
-  PERFORM pg_advisory_xact_lock(hashtext(p_appointment_date::text || '|' || p_start_time || '|' || COALESCE(p_doctor_slug, 'any')));
+  IF p_doctor_slug IS NULL OR btrim(p_doctor_slug) = '' THEN
+    RAISE EXCEPTION 'DOCTOR_REQUIRED';
+  END IF;
 
-  SELECT count(*) INTO v_active_count
-  FROM public.clinic_appointments
-  WHERE appointment_date = p_appointment_date
-    AND start_time = p_start_time
-    AND status IN ('pending', 'confirmed', 'completed')
-    AND (p_doctor_slug IS NULL OR doctor_slug = p_doctor_slug);
+  PERFORM pg_advisory_xact_lock(hashtext(p_doctor_slug || '|' || p_appointment_date::text));
 
-  IF v_active_count >= p_max_concurrent THEN
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.clinic_doctors d
+    JOIN public.clinic_doctor_services ds ON ds.doctor_slug = d.slug
+    WHERE d.slug = p_doctor_slug
+      AND d.is_active = true
+      AND (p_service_slug IS NULL OR ds.service_slug = p_service_slug)
+  ) INTO v_is_bookable;
+
+  IF NOT v_is_bookable THEN
+    RAISE EXCEPTION 'DOCTOR_NOT_BOOKABLE';
+  END IF;
+
+  v_req_range := public.clinic_appt_tsrange(p_appointment_date, p_start_time, p_end_time);
+
+  IF EXISTS (
+    SELECT 1
+    FROM public.clinic_appointments a
+    WHERE a.doctor_slug = p_doctor_slug
+      AND a.appointment_date = p_appointment_date
+      AND a.status IN ('pending', 'confirmed')
+      AND public.clinic_appt_tsrange(a.appointment_date, a.start_time, a.end_time) && v_req_range
+  ) THEN
     RAISE EXCEPTION 'SLOT_UNAVAILABLE';
   END IF;
 
@@ -204,7 +345,7 @@ BEGIN
     p_appointment_date,
     p_start_time,
     p_end_time,
-    'pending',
+    'confirmed',
     p_patient_name,
     p_patient_phone,
     COALESCE(p_patient_email, ''),
@@ -219,7 +360,15 @@ BEGIN
   )
   RETURNING * INTO v_row;
 
+  UPDATE public.clinic_settings
+  SET last_assigned_doctor_slug = p_doctor_slug,
+      updated_at = now()
+  WHERE id = 1;
+
   RETURN v_row;
+EXCEPTION
+  WHEN exclusion_violation THEN
+    RAISE EXCEPTION 'SLOT_UNAVAILABLE';
 END;
 $$;
 
@@ -231,6 +380,10 @@ ALTER TABLE public.clinic_availability_rules ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.clinic_closed_dates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.clinic_staff_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.clinic_appointments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.clinic_doctor_services ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.clinic_doctor_breaks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.clinic_doctor_time_off ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.clinic_settings ENABLE ROW LEVEL SECURITY;
 
 -- Public catalog read-only
 DROP POLICY IF EXISTS "Public read active services" ON public.clinic_services;
@@ -252,6 +405,14 @@ CREATE POLICY "Public read active rules" ON public.clinic_availability_rules
 DROP POLICY IF EXISTS "Public read closed dates" ON public.clinic_closed_dates;
 CREATE POLICY "Public read closed dates" ON public.clinic_closed_dates
   FOR SELECT USING (true);
+
+DROP POLICY IF EXISTS "Public read doctor services" ON public.clinic_doctor_services;
+CREATE POLICY "Public read doctor services" ON public.clinic_doctor_services
+  FOR SELECT USING (true);
+
+DROP POLICY IF EXISTS "Public read active breaks" ON public.clinic_doctor_breaks;
+CREATE POLICY "Public read active breaks" ON public.clinic_doctor_breaks
+  FOR SELECT USING (is_active = true);
 
 -- Staff management policies (authenticated Supabase Auth users listed in clinic_staff_users)
 DROP POLICY IF EXISTS "Staff self read" ON public.clinic_staff_users;
@@ -285,6 +446,30 @@ CREATE POLICY "Staff full access rules" ON public.clinic_availability_rules
 
 DROP POLICY IF EXISTS "Staff full access closed dates" ON public.clinic_closed_dates;
 CREATE POLICY "Staff full access closed dates" ON public.clinic_closed_dates
+  FOR ALL TO authenticated
+  USING (EXISTS (SELECT 1 FROM public.clinic_staff_users s WHERE s.user_id = auth.uid()))
+  WITH CHECK (EXISTS (SELECT 1 FROM public.clinic_staff_users s WHERE s.user_id = auth.uid()));
+
+DROP POLICY IF EXISTS "Staff full access doctor services" ON public.clinic_doctor_services;
+CREATE POLICY "Staff full access doctor services" ON public.clinic_doctor_services
+  FOR ALL TO authenticated
+  USING (EXISTS (SELECT 1 FROM public.clinic_staff_users s WHERE s.user_id = auth.uid()))
+  WITH CHECK (EXISTS (SELECT 1 FROM public.clinic_staff_users s WHERE s.user_id = auth.uid()));
+
+DROP POLICY IF EXISTS "Staff full access breaks" ON public.clinic_doctor_breaks;
+CREATE POLICY "Staff full access breaks" ON public.clinic_doctor_breaks
+  FOR ALL TO authenticated
+  USING (EXISTS (SELECT 1 FROM public.clinic_staff_users s WHERE s.user_id = auth.uid()))
+  WITH CHECK (EXISTS (SELECT 1 FROM public.clinic_staff_users s WHERE s.user_id = auth.uid()));
+
+DROP POLICY IF EXISTS "Staff full access time off" ON public.clinic_doctor_time_off;
+CREATE POLICY "Staff full access time off" ON public.clinic_doctor_time_off
+  FOR ALL TO authenticated
+  USING (EXISTS (SELECT 1 FROM public.clinic_staff_users s WHERE s.user_id = auth.uid()))
+  WITH CHECK (EXISTS (SELECT 1 FROM public.clinic_staff_users s WHERE s.user_id = auth.uid()));
+
+DROP POLICY IF EXISTS "Staff manage clinic settings" ON public.clinic_settings;
+CREATE POLICY "Staff manage clinic settings" ON public.clinic_settings
   FOR ALL TO authenticated
   USING (EXISTS (SELECT 1 FROM public.clinic_staff_users s WHERE s.user_id = auth.uid()))
   WITH CHECK (EXISTS (SELECT 1 FROM public.clinic_staff_users s WHERE s.user_id = auth.uid()));
@@ -331,9 +516,62 @@ WHERE NOT EXISTS (
   WHERE doctor_slug IS NULL AND weekday = w AND start_time = '09:00'::time
 );
 
+INSERT INTO public.clinic_doctor_services (doctor_slug, service_slug)
+SELECT d.slug, s.slug
+FROM public.clinic_doctors d
+JOIN public.clinic_services s ON (
+  (d.slug = 'doc-internal-1' AND s.slug IN ('internal-medicine', 'visa-medical', 'diagnostic-lab', 'imaging-screening'))
+  OR (d.slug = 'doc-cardio-1' AND s.slug IN ('internal-medicine', 'imaging-screening'))
+  OR (d.slug = 'doc-endo-1' AND s.slug IN ('internal-medicine', 'diagnostic-lab'))
+)
+ON CONFLICT (doctor_slug, service_slug) DO NOTHING;
+
+INSERT INTO public.clinic_settings (id, assignment_strategy, min_notice_minutes, cancel_cutoff_minutes)
+VALUES (1, 'least_busy', 120, 120)
+ON CONFLICT (id) DO NOTHING;
+
+-- 6. Explicit Role Grants (ensures service_role and authenticated staff never hit permission denied)
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+
+GRANT SELECT ON public.clinic_services TO anon, authenticated, service_role;
+GRANT SELECT ON public.clinic_specialties TO anon, authenticated, service_role;
+GRANT SELECT ON public.clinic_doctors TO anon, authenticated, service_role;
+GRANT SELECT ON public.clinic_availability_rules TO anon, authenticated, service_role;
+GRANT SELECT ON public.clinic_closed_dates TO anon, authenticated, service_role;
+GRANT SELECT ON public.clinic_doctor_services TO anon, authenticated, service_role;
+GRANT SELECT ON public.clinic_doctor_breaks TO anon, authenticated, service_role;
+
+GRANT INSERT, UPDATE, DELETE ON public.clinic_services TO authenticated, service_role;
+GRANT INSERT, UPDATE, DELETE ON public.clinic_specialties TO authenticated, service_role;
+GRANT INSERT, UPDATE, DELETE ON public.clinic_doctors TO authenticated, service_role;
+GRANT INSERT, UPDATE, DELETE ON public.clinic_availability_rules TO authenticated, service_role;
+GRANT INSERT, UPDATE, DELETE ON public.clinic_closed_dates TO authenticated, service_role;
+GRANT INSERT, UPDATE, DELETE ON public.clinic_doctor_services TO authenticated, service_role;
+GRANT INSERT, UPDATE, DELETE ON public.clinic_doctor_breaks TO authenticated, service_role;
+
+REVOKE ALL ON public.clinic_doctor_time_off FROM anon, public;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.clinic_doctor_time_off TO authenticated;
+GRANT ALL ON public.clinic_doctor_time_off TO service_role;
+
+REVOKE ALL ON public.clinic_settings FROM anon, public;
+GRANT SELECT, INSERT, UPDATE ON public.clinic_settings TO authenticated;
+GRANT ALL ON public.clinic_settings TO service_role;
+
+GRANT SELECT ON public.clinic_staff_users TO authenticated;
+GRANT ALL ON public.clinic_staff_users TO service_role;
+
+REVOKE ALL ON public.clinic_appointments FROM anon, public;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.clinic_appointments TO authenticated;
+GRANT ALL ON public.clinic_appointments TO service_role;
+
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.create_clinic_appointment(text, text, text, text, text, date, text, text, text, text, text, text, text, text, text, boolean, text, timestamptz, text, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_clinic_appointment(text, text, text, text, text, date, text, text, text, text, text, text, text, text, text, boolean, text, timestamptz, text, integer) TO service_role;
+
 -- AFTER creating your admin user in Supabase Authentication -> Users, run:
 -- INSERT INTO public.clinic_staff_users (user_id, email, full_name, role)
 -- SELECT id, email, 'Clinic Admin', 'admin'
 -- FROM auth.users
 -- WHERE email = 'your-admin@example.com'
 -- ON CONFLICT (user_id) DO NOTHING;
+
