@@ -951,6 +951,25 @@ export function BookingWizard({
                 {t('bookingCard.manageBtn')}
               </Link>
             )}
+            {source !== 'mini_app' && (
+              <a
+                href={`${CLINIC_INFO.telegram.url}?start=${encodeURIComponent(confirmed.reference_code)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl border border-[#1172B0] text-[#1172B0] hover:bg-[#EAF3FA] text-sm font-semibold"
+              >
+                <Send className="w-4 h-4" aria-hidden="true" />
+                <span>
+                  {lang === 'am'
+                    ? `በቴሌግራም ማረጋገጫ ያግኙ (${CLINIC_INFO.telegram.handle})`
+                    : lang === 'om'
+                      ? `Mirkaneessa Telegram (${CLINIC_INFO.telegram.handle})`
+                      : confirmed.telegram_linked
+                        ? `Open on Telegram (${CLINIC_INFO.telegram.handle})`
+                        : `Get Telegram Updates (${CLINIC_INFO.telegram.handle})`}
+                </span>
+              </a>
+            )}
             <button
               type="button"
               onClick={resetWizard}
