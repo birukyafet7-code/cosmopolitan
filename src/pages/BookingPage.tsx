@@ -21,8 +21,10 @@ import {
   ApiUnavailableError,
   ApiValidationError,
   type AvailabilitySlot,
+  type BookableServiceItem,
   createAppointmentApi,
   fetchAvailability,
+  fetchBookableCatalog,
 } from '../api/clinicApi';
 import {
   CLINIC_INFO,
@@ -138,6 +140,8 @@ export function BookingWizard({
   const initialSpecialtyParam = searchParams.get('specialty');
 
   const [step, setStep] = useState(1);
+  const [dynamicServices, setDynamicServices] = useState<BookableServiceItem[] | null>(null);
+
   const [bookingType, setBookingType] = useState<'consultation' | 'lab' | 'visa'>(() => {
     if (initialTypeParam === 'lab' || initialTypeParam === 'visa') return initialTypeParam;
     if (initialServiceParam === 'diagnostic-lab' || initialServiceParam === 'imaging-screening') {
@@ -186,6 +190,74 @@ export function BookingWizard({
   const [copiedToken, setCopiedToken] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
+    fetchBookableCatalog()
+      .then((catalog) => {
+        if (cancelled) return;
+        setDynamicServices(catalog.services || []);
+      })
+      .catch(() => {
+        // Offline / static fallback uses CORE_SERVICES
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const bookableServices = useMemo(() => {
+    if (dynamicServices !== null) {
+      return dynamicServices.map((svc) => ({
+        id: svc.slug,
+        bookingType: (svc.category === 'visa'
+          ? 'visa'
+          : svc.category === 'lab' || svc.category === 'imaging'
+            ? 'lab'
+            : 'consultation') as 'consultation' | 'lab' | 'visa',
+        durationMinutes: svc.duration_minutes || 30,
+        price: svc.price ?? null,
+        title: {
+          en: svc.title_en,
+          am: svc.title_am || svc.title_en,
+          om: svc.title_om || svc.title_en,
+        },
+        summary: {
+          en: svc.summary_en,
+          am: svc.summary_am || svc.summary_en,
+          om: svc.summary_om || svc.summary_en,
+        },
+      }));
+    }
+    return CORE_SERVICES.map((svc) => ({
+      id: svc.id,
+      bookingType: svc.bookingType,
+      durationMinutes: svc.id === 'visa-medical' ? 45 : 30,
+      price: null as number | null,
+      title: svc.title,
+      summary: svc.summary,
+    }));
+  }, [dynamicServices]);
+
+  useEffect(() => {
+    if (dynamicServices === null) return;
+    if (bookableServices.length === 0) {
+      setServiceSlug('');
+      return;
+    }
+    if (!bookableServices.some((s) => s.id === serviceSlug)) {
+      const first = bookableServices[0];
+      setServiceSlug(first.id);
+      setBookingType(first.bookingType);
+      if (first.id !== 'internal-medicine') {
+        setSpecialtySlug('');
+      }
+    }
+  }, [dynamicServices, bookableServices, serviceSlug]);
+
+  useEffect(() => {
+    if (!serviceSlug) {
+      setSlots([]);
+      return;
+    }
     const localEth = toEthiopianDate(appointmentDate);
     if (localEth) {
       setEthDateLabel(lang === 'am' ? localEth.display_am : localEth.display_en);
@@ -238,8 +310,17 @@ export function BookingWizard({
   ];
 
   const selectedService = useMemo(
-    () => CORE_SERVICES.find((s) => s.id === serviceSlug) || CORE_SERVICES[1],
-    [serviceSlug],
+    () =>
+      bookableServices.find((s) => s.id === serviceSlug) ||
+      bookableServices[0] || {
+        id: 'internal-medicine',
+        bookingType: 'consultation' as const,
+        durationMinutes: 30,
+        price: null as number | null,
+        title: CORE_SERVICES[1].title,
+        summary: CORE_SERVICES[1].summary,
+      },
+    [bookableServices, serviceSlug],
   );
   const selectedSpecialty = useMemo(
     () => SPECIALIST_CLINICS.find((sp) => sp.slug === specialtySlug) || null,
@@ -247,7 +328,7 @@ export function BookingWizard({
   );
 
   const handleSelectCoreService = (svcId: string) => {
-    const svc = CORE_SERVICES.find((s) => s.id === svcId);
+    const svc = bookableServices.find((s) => s.id === svcId);
     setServiceSlug(svcId);
     if (svc) {
       setBookingType(svc.bookingType);
@@ -261,7 +342,12 @@ export function BookingWizard({
     setSpecialtySlug(specSlug);
     if (specSlug) {
       setBookingType('consultation');
-      setServiceSlug('internal-medicine');
+      const consultSvc =
+        bookableServices.find((s) => s.id === 'internal-medicine') ||
+        bookableServices.find((s) => s.bookingType === 'consultation');
+      if (consultSvc) {
+        setServiceSlug(consultSvc.id);
+      }
     }
   };
 
@@ -387,33 +473,55 @@ export function BookingWizard({
             </p>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            {CORE_SERVICES.map((svc, idx) => {
-              const selected = serviceSlug === svc.id && !specialtySlug;
-              const Icon = idx === 0 ? FlaskConical : idx === 2 ? ShieldCheck : Stethoscope;
-              return (
-                <button
-                  key={svc.id}
-                  type="button"
-                  onClick={() => handleSelectCoreService(svc.id)}
-                  className={`rounded-xl border p-4 text-left transition-all cursor-pointer ${
-                    selected
-                      ? 'border-[#1172B0] bg-[#EAF3FA]/60 ring-2 ring-[#1172B0]/20'
-                      : 'border-[#DCE7F3] bg-white hover:border-[#1172B0]/45'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="w-9 h-9 rounded-lg bg-[#EAF3FA] text-[#1172B0] flex items-center justify-center shrink-0">
-                      <Icon className="w-4 h-4" aria-hidden="true" />
+          {bookableServices.length === 0 ? (
+            <div className="rounded-xl bg-[#F4F7FA] border border-[#DCE7F3] p-5 text-sm text-[#0F2544]">
+              No clinical services are currently open for online booking. Please call reception at{' '}
+              <a href={CLINIC_INFO.phones.primaryHref} className="font-semibold text-[#1172B0]">
+                {CLINIC_INFO.phones.primaryDisplay}
+              </a>
+              .
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              {bookableServices.map((svc) => {
+                const selected = serviceSlug === svc.id && !specialtySlug;
+                const Icon =
+                  svc.bookingType === 'lab'
+                    ? FlaskConical
+                    : svc.bookingType === 'visa'
+                      ? ShieldCheck
+                      : Stethoscope;
+                return (
+                  <button
+                    key={svc.id}
+                    type="button"
+                    onClick={() => handleSelectCoreService(svc.id)}
+                    className={`rounded-xl border p-4 text-left transition-all cursor-pointer ${
+                      selected
+                        ? 'border-[#1172B0] bg-[#EAF3FA]/60 ring-2 ring-[#1172B0]/20'
+                        : 'border-[#DCE7F3] bg-white hover:border-[#1172B0]/45'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="w-9 h-9 rounded-lg bg-[#EAF3FA] text-[#1172B0] flex items-center justify-center shrink-0">
+                        <Icon className="w-4 h-4" aria-hidden="true" />
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {svc.price != null && (
+                          <span className="text-[11px] font-semibold text-[#1172B0] tabular-nums">
+                            {Number(svc.price).toLocaleString()} ETB
+                          </span>
+                        )}
+                        {selected && <CheckCircle2 className="w-5 h-5 text-[#1172B0]" />}
+                      </div>
                     </div>
-                    {selected && <CheckCircle2 className="w-5 h-5 text-[#1172B0]" />}
-                  </div>
-                  <h3 className="font-bold text-sm text-[#0F2544] mt-3">{svc.title[lang]}</h3>
-                  <p className="text-xs text-[#575758] mt-1 line-clamp-2">{svc.summary[lang]}</p>
-                </button>
-              );
-            })}
-          </div>
+                    <h3 className="font-bold text-sm text-[#0F2544] mt-3">{svc.title[lang]}</h3>
+                    <p className="text-xs text-[#575758] mt-1 line-clamp-2">{svc.summary[lang]}</p>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <div className="pt-2 border-t border-[#DCE7F3]">
             <label
@@ -446,8 +554,9 @@ export function BookingWizard({
             </Link>
             <button
               type="button"
+              disabled={!serviceSlug || bookableServices.length === 0}
               onClick={() => setStep(2)}
-              className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-sm font-semibold cursor-pointer"
+              className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
             >
               <span>{t('bookingCard.nextBtn')}</span>
               <ArrowRight className="w-4 h-4" aria-hidden="true" />
@@ -726,7 +835,11 @@ export function BookingWizard({
             </div>
             <div className="pt-2 border-t border-[#DCE7F3] flex justify-between gap-4 text-xs">
               <span className="text-[#575758]">Pricing</span>
-              <span className="font-semibold text-[#1172B0]">{t('bookingCard.pricingNotice')}</span>
+              <span className="font-semibold text-[#1172B0]">
+                {selectedService.price != null
+                  ? `${Number(selectedService.price).toLocaleString()} ETB`
+                  : t('bookingCard.pricingNotice')}
+              </span>
             </div>
           </div>
 
