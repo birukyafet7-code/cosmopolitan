@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {applyPageMetaTags} from './src/config/siteMeta.js';
 
 export default defineConfig(() => {
   const apiProxyTarget = process.env.VITE_API_PROXY_TARGET;
@@ -11,6 +12,16 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'per-page-og-meta-dev',
+        apply: 'serve',
+        transformIndexHtml: {
+          order: 'pre',
+          handler(html, ctx) {
+            return applyPageMetaTags(html, ctx.originalUrl || '/');
+          },
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
