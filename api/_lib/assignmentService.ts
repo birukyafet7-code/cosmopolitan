@@ -37,6 +37,22 @@ export interface DoctorServiceRow {
   service_slug: string;
 }
 
+export interface ServiceRecord {
+  slug: string;
+  category: string;
+  title_en: string;
+  title_am: string;
+  title_om: string;
+  summary_en: string;
+  summary_am: string;
+  summary_om: string;
+  duration_minutes: number;
+  price?: number | null;
+  confirm_note?: string;
+  display_order: number;
+  is_active: boolean;
+}
+
 export interface AvailabilityRuleRow {
   doctor_slug: string | null;
   weekday: number;
@@ -595,7 +611,7 @@ export async function loadAvailabilityDataset(
     serviceSlug
       ? supabase
           .from('clinic_services')
-          .select('duration_minutes')
+          .select('slug, duration_minutes, is_active')
           .eq('slug', serviceSlug)
           .maybeSingle()
       : Promise.resolve({data: null}),
@@ -622,7 +638,10 @@ export async function loadAvailabilityDataset(
       .in('status', ['pending', 'confirmed', 'checked_in']),
   ]);
 
-  const durationMinutes = Math.max(15, Number(serviceRes.data?.duration_minutes) || 30);
+  const serviceData = serviceRes.data as {duration_minutes?: number; is_active?: boolean} | null;
+  const serviceBlocked = Boolean(serviceSlug && serviceData && serviceData.is_active === false);
+  const durationMinutes = Math.max(15, Number(serviceData?.duration_minutes) || 30);
+  const clinicClosed = Boolean(closedRes.data?.is_closed);
 
   return {
     dateIso: options.dateIso,
@@ -630,8 +649,10 @@ export async function loadAvailabilityDataset(
     specialtySlug,
     preferredDoctorSlug,
     durationMinutes,
-    isClosed: Boolean(closedRes.data?.is_closed),
-    closedReason: String(closedRes.data?.reason || 'Clinic closed for this date.'),
+    isClosed: clinicClosed || serviceBlocked,
+    closedReason: serviceBlocked
+      ? 'This service is currently unavailable for booking.'
+      : String(closedRes.data?.reason || 'Clinic closed for this date.'),
     settings,
     doctors: (doctorsRes.data || []) as DoctorRecord[],
     doctorServices: (doctorServicesRes.data || []) as DoctorServiceRow[],
@@ -643,6 +664,96 @@ export async function loadAvailabilityDataset(
     strategyOverride: options.strategyOverride,
     ignoreMinNotice: options.ignoreMinNotice,
     nowUtcMs: options.nowUtcMs,
+  };
+}
+
+/**
+ * Returns only services that are active AND have at least one active assigned doctor
+ * with an active working schedule (doctor-specific or global fallback).
+ * Ensures blocked services and services with zero bookable doctors are hidden from patients.
+ */
+export function filterBookableServicesForPatients(params: {
+  services: ServiceRecord[];
+  doctors: DoctorRecord[];
+  doctorServices: DoctorServiceRow[];
+  rules?: AvailabilityRuleRow[];
+}): Array<ServiceRecord & {bookable_doctor_count: number}> {
+  const activeDoctorsBySlug = new Map(
+    params.doctors.filter((d) => d.is_active).map((d) => [d.slug, d]),
+  );
+
+  const rulesProvided = Array.isArray(params.rules);
+  const hasGlobalActiveRule = rulesProvided
+    ? params.rules!.some((r) => r.doctor_slug === null && r.is_active)
+    : true;
+  const doctorSpecificActiveRules = new Set<string>();
+  if (rulesProvided) {
+    for (const r of params.rules!) {
+      if (r.doctor_slug && r.is_active) {
+        doctorSpecificActiveRules.add(r.doctor_slug);
+      }
+    }
+  }
+
+  const bookableDoctorsPerService = new Map<string, Set<string>>();
+  for (const ds of params.doctorServices) {
+    if (!activeDoctorsBySlug.has(ds.doctor_slug)) continue;
+    const hasSchedule = hasGlobalActiveRule || doctorSpecificActiveRules.has(ds.doctor_slug);
+    if (!hasSchedule) continue;
+    if (!bookableDoctorsPerService.has(ds.service_slug)) {
+      bookableDoctorsPerService.set(ds.service_slug, new Set());
+    }
+    bookableDoctorsPerService.get(ds.service_slug)!.add(ds.doctor_slug);
+  }
+
+  return [...params.services]
+    .filter((svc) => {
+      if (!svc.is_active) return false;
+      const docs = bookableDoctorsPerService.get(svc.slug);
+      return Boolean(docs && docs.size > 0);
+    })
+    .sort((a, b) => (a.display_order || 0) - (b.display_order || 0))
+    .map((svc) => ({
+      ...svc,
+      bookable_doctor_count: bookableDoctorsPerService.get(svc.slug)?.size || 0,
+    }));
+}
+
+export async function getBookableCatalog(supabase: SupabaseClient): Promise<{
+  services: Array<ServiceRecord & {bookable_doctor_count: number}>;
+  specialties: Array<Record<string, unknown>>;
+}> {
+  const [svcRes, docRes, dsRes, rulesRes, specRes] = await Promise.all([
+    supabase
+      .from('clinic_services')
+      .select('*')
+      .eq('is_active', true)
+      .order('display_order', {ascending: true}),
+    supabase
+      .from('clinic_doctors')
+      .select('slug, full_name_en, full_name_am, full_name_om, role_en, specialty_slug, display_order, is_active')
+      .eq('is_active', true),
+    supabase.from('clinic_doctor_services').select('doctor_slug, service_slug'),
+    supabase
+      .from('clinic_availability_rules')
+      .select('doctor_slug, weekday, start_time, end_time, slot_minutes, is_active'),
+    supabase
+      .from('clinic_specialties')
+      .select('*')
+      .eq('is_active', true)
+      .order('display_order', {ascending: true}),
+  ]);
+
+  const services = filterBookableServicesForPatients({
+    services: (svcRes.data || []) as ServiceRecord[],
+    doctors: (docRes.data || []) as DoctorRecord[],
+    doctorServices: (dsRes.data || []) as DoctorServiceRow[],
+    rules: (rulesRes.data || []) as AvailabilityRuleRow[],
+  });
+
+  return {
+    services,
+    specialties: (specRes.data || []) as Array<Record<string, unknown>>,
   };
 }
 
