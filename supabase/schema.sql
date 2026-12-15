@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS public.clinic_services (
   summary_am text NOT NULL,
   summary_om text NOT NULL,
   duration_minutes integer NOT NULL DEFAULT 30,
+  price numeric(10, 2) DEFAULT NULL CHECK (price IS NULL OR price >= 0),
   confirm_note text NOT NULL DEFAULT '',
   display_order integer NOT NULL DEFAULT 0,
   is_active boolean NOT NULL DEFAULT true
