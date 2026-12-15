@@ -5,8 +5,11 @@ import {
   SlotConflictError,
 } from './assignmentService.js';
 import {
+  fetchDoctorDisplayMap,
   notifyTelegramCancellation,
   notifyTelegramReassignment,
+  notifyTelegramStatusChange,
+  resolvePatientChatId,
   serializeAppointment,
 } from './clinicLogic.js';
 
@@ -206,9 +209,14 @@ export async function handleAdminAction(
       targetDoctorSlug: body.target_doctor_slug ? String(body.target_doctor_slug) : null,
       nowUtcMs,
     });
-    const notified = await notifyTelegramReassignment(appointment, assignedDoctor);
+    const resolvedChatId = await resolvePatientChatId(appointment, supabase);
+    const enrichedRow =
+      resolvedChatId && !appointment.telegram_chat_id
+        ? {...appointment, telegram_chat_id: resolvedChatId}
+        : appointment;
+    const notified = await notifyTelegramReassignment(enrichedRow, assignedDoctor);
     return {
-      appointment: serializeAppointment(appointment, undefined, assignedDoctor),
+      appointment: serializeAppointment(enrichedRow, undefined, assignedDoctor),
       assigned_doctor_name: assignedDoctor.full_name_en,
       notified,
     };
@@ -231,16 +239,24 @@ export async function handleAdminAction(
     const nextNotes = reason
       ? [existingNotes, `Staff cancel: ${reason}`].filter(Boolean).join(' | ')
       : existingNotes;
+    const resolvedChatId = await resolvePatientChatId(current as Record<string, unknown>, supabase);
 
     const {data: updated, error: updErr} = await supabase
       .from('clinic_appointments')
-      .update({status: 'cancelled', notes: nextNotes})
+      .update({
+        status: 'cancelled',
+        notes: nextNotes,
+        ...(resolvedChatId && !current.telegram_chat_id ? {telegram_chat_id: resolvedChatId} : {}),
+      })
       .eq('id', String(body.appointment_id))
       .select('*')
       .single();
 
     if (updErr) throw new Error(updErr.message);
-    const notified = await notifyTelegramCancellation(updated as Record<string, unknown>, reason);
+    const notified = await notifyTelegramCancellation(updated as Record<string, unknown>, reason, {
+      actor: 'staff',
+      notifyStaff: true,
+    });
     return {
       appointment: serializeAppointment(updated as Record<string, unknown>),
       notified,
@@ -262,7 +278,23 @@ export async function handleAdminAction(
       .select('*')
       .single();
     if (updErr) throw new Error(updErr.message);
-    return {appointment: updated};
+
+    const updatedRow = updated as Record<string, unknown>;
+    const resolvedChatId = await resolvePatientChatId(updatedRow, supabase);
+    if (resolvedChatId && !updatedRow.telegram_chat_id) {
+      updatedRow.telegram_chat_id = resolvedChatId;
+      await supabase
+        .from('clinic_appointments')
+        .update({telegram_chat_id: resolvedChatId})
+        .eq('id', String(body.appointment_id));
+    }
+
+    const doctorSlug = updatedRow.doctor_slug ? String(updatedRow.doctor_slug) : null;
+    const doctorMap = await fetchDoctorDisplayMap(supabase, [doctorSlug]);
+    const doctorInfo = doctorSlug ? doctorMap.get(doctorSlug) || null : null;
+    const notified = await notifyTelegramStatusChange(updatedRow, body.status, doctorInfo);
+
+    return {appointment: updatedRow, notified};
   }
 
   if (action === 'upsert_service') {
