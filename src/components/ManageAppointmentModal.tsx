@@ -3,6 +3,8 @@ import {type FormEvent, useEffect, useState} from 'react';
 import {
   type AppointmentDetail,
   ApiUnavailableError,
+  ApiValidationError,
+  type AvailabilitySlot,
   cancelAppointmentApi,
   fetchAvailability,
   getManageAppointmentApi,
@@ -29,11 +31,12 @@ export function ManageAppointmentModal({
   const [error, setError] = useState('');
   const [newDate, setNewDate] = useState('');
   const [newTime, setNewTime] = useState('10:30');
-  const [availableSlots, setAvailableSlots] = useState<string[]>([
-    '09:00',
-    '10:30',
-    '11:30',
-    '14:00',
+  const [slotsRefreshTick, setSlotsRefreshTick] = useState(0);
+  const [availabilitySlots, setAvailabilitySlots] = useState<AvailabilitySlot[]>([
+    {time: '09:00', available: true, remaining: 1},
+    {time: '10:30', available: true, remaining: 1},
+    {time: '11:30', available: true, remaining: 1},
+    {time: '14:00', available: true, remaining: 1},
   ]);
   const [cancelReason, setCancelReason] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
@@ -71,21 +74,23 @@ export function ManageAppointmentModal({
   }, [open, initialToken, lang]);
 
   useEffect(() => {
-    if (!newDate || !open) return;
-    fetchAvailability(newDate, appointment?.doctor_slug || 'any')
+    if (!newDate || !open || !appointment) return;
+    fetchAvailability(newDate, {
+      serviceSlug: appointment.service_slug,
+      specialtySlug: appointment.specialty_slug,
+    })
       .then((res) => {
-        const openTimes = res.slots.filter((s) => s.available).map((s) => s.time);
-        if (openTimes.length > 0) {
-          setAvailableSlots(openTimes);
-          if (!openTimes.includes(newTime)) {
-            setNewTime(openTimes[0]);
-          }
-        }
+        setAvailabilitySlots(res.slots);
+        const firstOpen = res.slots.find((s) => s.available);
+        setNewTime((prev) => {
+          if (res.slots.some((s) => s.time === prev && s.available)) return prev;
+          return firstOpen ? firstOpen.time : '';
+        });
       })
       .catch(() => {
         // Keep default slots when offline
       });
-  }, [newDate, open, appointment?.doctor_slug]);
+  }, [newDate, open, appointment, slotsRefreshTick]);
 
   if (!open) return null;
 
@@ -122,7 +127,18 @@ export function ManageAppointmentModal({
             : 'Appointment rescheduled successfully.',
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not reschedule.');
+      if (err instanceof ApiValidationError && err.status === 409) {
+        setError(
+          lang === 'am'
+            ? 'ይህ ሰዓት አሁን ተይዟል። እባክዎ ሌላ ክፍት ሰዓት ይምረጡ።'
+            : lang === 'om'
+              ? 'Sa’aatiin kun amma qabameera. Maaloo sa’aatii banaa biraa filadhaa.'
+              : 'That time was just taken. Please pick another available time.',
+        );
+        setSlotsRefreshTick((n) => n + 1);
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not reschedule.');
+      }
     } finally {
       setLoading(false);
     }
@@ -233,21 +249,52 @@ export function ManageAppointmentModal({
           {appointment && (
             <div className="space-y-4">
               <div className="rounded-xl bg-[#F3F8FC] border border-[#DCE7F3] p-4 text-xs space-y-1.5 tabular-nums">
-                <div className="flex justify-between">
+                <div className="flex justify-between gap-3">
                   <span className="text-[#575758]">Reference:</span>
                   <span className="font-bold text-[#0F2544]">{appointment.reference_code}</span>
                 </div>
-                <div className="flex justify-between">
+                <div className="flex justify-between gap-3">
                   <span className="text-[#575758]">Status:</span>
                   <span className="font-semibold uppercase text-[#1172B0]">
                     {appointment.status}
                   </span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-[#575758]">Visit:</span>
-                  <span className="text-[#0F2544]">
+                {(appointment.doctor_name || appointment.doctor_name_en) && (
+                  <div className="flex justify-between gap-3">
+                    <span className="text-[#575758]">
+                      {lang === 'am'
+                        ? 'የተመደበ ሀኪም:'
+                        : lang === 'om'
+                          ? 'Hakiima Ramadame:'
+                          : 'Assigned Doctor:'}
+                    </span>
+                    <span className="font-semibold text-[#0F2544] text-right">
+                      {lang === 'am'
+                        ? appointment.doctor_name_am ||
+                          appointment.doctor_name ||
+                          appointment.doctor_name_en
+                        : lang === 'om'
+                          ? appointment.doctor_name_om ||
+                            appointment.doctor_name ||
+                            appointment.doctor_name_en
+                          : appointment.doctor_name_en || appointment.doctor_name}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between gap-3">
+                  <span className="text-[#575758]">
+                    {lang === 'am'
+                      ? 'ቀን እና ሰዓት:'
+                      : lang === 'om'
+                        ? 'Guyyaa fi Sa’aatii:'
+                        : 'Date & Time:'}
+                  </span>
+                  <span className="text-[#0F2544] text-right">
                     {appointment.appointment_date} · {appointment.start_time.slice(0, 5)} (
-                    {appointment.ethiopian_date?.display_en})
+                    {lang === 'am'
+                      ? appointment.ethiopian_date?.display_am
+                      : appointment.ethiopian_date?.display_en}
+                    )
                   </span>
                 </div>
               </div>
@@ -274,9 +321,10 @@ export function ManageAppointmentModal({
                         onChange={(e) => setNewTime(e.target.value)}
                         className="rounded-lg border border-[#DCE7F3] px-3 py-2 text-sm tabular-nums bg-white"
                       >
-                        {availableSlots.map((slot) => (
-                          <option key={slot} value={slot}>
-                            {slot}
+                        {availabilitySlots.map((slot) => (
+                          <option key={slot.time} value={slot.time} disabled={!slot.available}>
+                            {slot.time}
+                            {!slot.available ? ' (Full)' : ''}
                           </option>
                         ))}
                       </select>
@@ -284,7 +332,7 @@ export function ManageAppointmentModal({
                     <button
                       type="button"
                       onClick={handleReschedule}
-                      disabled={loading}
+                      disabled={loading || !newTime}
                       className="w-full py-2 px-4 rounded-lg bg-[#1172B0] hover:bg-[#0D5D91] text-white text-xs sm:text-sm font-semibold cursor-pointer disabled:opacity-60"
                     >
                       {lang === 'am'
