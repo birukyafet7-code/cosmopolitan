@@ -3,11 +3,13 @@ import {
   SlotConflictError,
 } from '../_lib/assignmentService.js';
 import {
+  findKnownTelegramChatId,
   generateManageToken,
   generateReferenceCode,
   isValidIsoDate,
   isValidTimeSlot,
   normalizeEthiopianPhone,
+  normalizeTelegramUsername,
   notifyTelegramBooking,
   serializeAppointment,
   verifyTelegramInitData,
@@ -93,9 +95,15 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   const initData = getHeader(req, 'x-telegram-init-data');
   const tgUser = initData ? verifyTelegramInitData(initData) : null;
+  const normalizedUsername = normalizeTelegramUsername(
+    String(body.telegram_username || tgUser?.username || ''),
+  );
 
   try {
     const supabase = getSupabaseAdmin();
+    const resolvedChatId = tgUser
+      ? String(tgUser.user_id)
+      : await findKnownTelegramChatId(supabase, normalizedUsername);
     const referenceCode = generateReferenceCode(appointmentDate);
     const {raw: rawToken, hash: tokenHash} = generateManageToken();
     const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
@@ -111,10 +119,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       patientName: fullName,
       patientPhone: normalizedPhone,
       patientEmail: String(body.email || '').trim().slice(0, 120),
-      telegramUsername: String(body.telegram_username || tgUser?.username || '')
-        .trim()
-        .slice(0, 64),
-      telegramChatId: tgUser ? String(tgUser.user_id) : '',
+      telegramUsername: normalizedUsername,
+      telegramChatId: resolvedChatId,
       preferredLanguage: preferredLang,
       notes: String(body.notes || '').trim().slice(0, 500),
       consentGiven: true,
