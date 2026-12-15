@@ -1,3 +1,4 @@
+import {getSiteUrl} from '../src/config/siteMeta.js';
 import {
   type ApiRequest,
   type ApiResponse,
@@ -52,8 +53,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     return res.status(500).json({detail: 'TELEGRAM_BOT_TOKEN not configured'});
   }
 
-  const siteUrl = (process.env.PUBLIC_SITE_URL || 'https://cosmopolitanclinic.et').replace(/\/+$/, '');
-  const miniAppUrl = (process.env.MINI_APP_URL || `${siteUrl}/?miniapp=1`).trim();
+  const siteUrl = getSiteUrl();
+  const miniAppUrl = (process.env.MINI_APP_URL || `${siteUrl}/mini-app`).trim();
 
   try {
     const update = parseJsonBody<TelegramUpdate>(req);
