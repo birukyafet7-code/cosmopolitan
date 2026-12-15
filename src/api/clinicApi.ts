@@ -85,6 +85,7 @@ export interface AppointmentDetail {
   doctor_name_en?: string | null;
   doctor_name_am?: string | null;
   doctor_name_om?: string | null;
+  telegram_linked?: boolean;
   notes: string;
   created_at: string;
   manage_token?: string;
