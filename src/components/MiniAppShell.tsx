@@ -194,6 +194,16 @@ export function MiniAppShell({
                       <span className="font-bold text-[#0F2544]">{appt.reference_code}</span>
                       <span className="uppercase font-semibold text-[#1172B0]">{appt.status}</span>
                     </div>
+                    {(appt.doctor_name || appt.doctor_name_en) && (
+                      <div className="font-medium text-[#0F2544]">
+                        {t('bookingCard.assignedDoctorLabel')}:{' '}
+                        {lang === 'am'
+                          ? appt.doctor_name_am || appt.doctor_name || appt.doctor_name_en
+                          : lang === 'om'
+                            ? appt.doctor_name_om || appt.doctor_name || appt.doctor_name_en
+                            : appt.doctor_name_en || appt.doctor_name}
+                      </div>
+                    )}
                     <div className="text-[#575758] tabular-nums">
                       {appt.appointment_date} · {appt.start_time.slice(0, 5)} (
                       {lang === 'am'
