@@ -1,26 +1,6 @@
 import type {User} from '@supabase/supabase-js';
-import {
-  AlertCircle,
-  BarChart3,
-  CalendarDays,
-  Check,
-  CheckCircle2,
-  Copy,
-  Download,
-  Lock,
-  LogOut,
-  Moon,
-  Plus,
-  RefreshCw,
-  Search,
-  Settings,
-  Stethoscope,
-  Sun,
-  Trash2,
-  UserCheck,
-  X,
-} from 'lucide-react';
-import {type FormEvent, useCallback, useEffect, useMemo, useState} from 'react';
+import {AlertTriangle, BarChart3, CalendarDays, Check, CheckCircle2, Copy, Download, Lock, LogOut, Moon, Plus, RefreshCw, Search, Settings, Stethoscope, Sun, Trash2, UserCheck, X, AlertCircle} from 'lucide-react';
+import {type FormEvent, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Link} from 'react-router-dom';
 import {
   Bar,
@@ -36,7 +16,12 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import {reassignAppointmentStaffApi} from '../api/clinicApi';
+import {
+  AdminBlockConflictError,
+  type AffectedAppointmentItem,
+  callAdminActionApi,
+  reassignAppointmentStaffApi,
+} from '../api/clinicApi';
 import {ClinicLogo} from '../components/ClinicLogo';
 import {SPECIALIST_CLINICS} from '../config/clinic';
 import {isSupabaseClientConfigured, supabase} from '../lib/supabase';
@@ -83,10 +68,24 @@ interface ServiceRow {
   slug: string;
   category: string;
   title_en: string;
+  title_am?: string;
+  title_om?: string;
+  summary_en?: string;
+  summary_am?: string;
+  summary_om?: string;
   duration_minutes: number;
+  price?: number | null;
   confirm_note: string;
   display_order: number;
   is_active: boolean;
+}
+
+interface BlockingConflictState {
+  targetType: 'service' | 'doctor' | 'assignment';
+  targetLabel: string;
+  message: string;
+  affectedAppointments: AffectedAppointmentItem[];
+  retryAction: () => Promise<void>;
 }
 
 interface DoctorRow {
@@ -180,14 +179,13 @@ function timeToMinutes(t: string): number {
   return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
 }
 
-function slugifyDoctorName(name: string): string {
-  const base = name
+function slugPreview(name: string, fallback: string, prefix = ''): string {
+  const cleaned = name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 32);
-  const suffix = Math.random().toString(36).slice(2, 6);
-  return `doc-${base || 'physician'}-${suffix}`;
+    .slice(0, 40);
+  return `${prefix}${cleaned || fallback}`;
 }
 
 export function AdminPage() {
@@ -204,6 +202,9 @@ export function AdminPage() {
   const [passwordInput, setPasswordInput] = useState('');
   const [signingIn, setSigningIn] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
+
+  const manualSignOutRef = useRef(false);
+  const activeUserIdRef = useRef<string | null>(null);
 
   const [tab, setTab] = useState<AdminTab>('overview');
   const [dataLoading, setDataLoading] = useState(false);
@@ -228,10 +229,31 @@ export function AdminPage() {
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [dateFilter, setDateFilter] = useState<string>('');
 
+  // Service add & edit state
+  const [showAddService, setShowAddService] = useState(false);
+  const [newSvcTitleEn, setNewSvcTitleEn] = useState('');
+  const [newSvcTitleAm, setNewSvcTitleAm] = useState('');
+  const [newSvcTitleOm, setNewSvcTitleOm] = useState('');
+  const [newSvcCategory, setNewSvcCategory] = useState<'consultation' | 'lab' | 'visa' | 'imaging'>('consultation');
+  const [newSvcDuration, setNewSvcDuration] = useState<number>(30);
+  const [newSvcPrice, setNewSvcPrice] = useState<string>('');
+  const [newSvcSummaryEn, setNewSvcSummaryEn] = useState('');
+  const [newSvcDoctorSlugs, setNewSvcDoctorSlugs] = useState<string[]>([]);
+
+  const [editingServiceSlug, setEditingServiceSlug] = useState<string | null>(null);
+  const [editingSvcTitleEn, setEditingSvcTitleEn] = useState('');
+  const [editingSvcTitleAm, setEditingSvcTitleAm] = useState('');
+  const [editingSvcTitleOm, setEditingSvcTitleOm] = useState('');
+  const [editingSvcCategory, setEditingSvcCategory] = useState<'consultation' | 'lab' | 'visa' | 'imaging'>('consultation');
+  const [editingSvcDuration, setEditingSvcDuration] = useState<number>(30);
+  const [editingSvcPrice, setEditingSvcPrice] = useState<string>('');
+  const [editingSvcSummaryEn, setEditingSvcSummaryEn] = useState('');
+
   // Doctor add & edit state
   const [showAddDoctor, setShowAddDoctor] = useState(false);
   const [newDocNameEn, setNewDocNameEn] = useState('');
   const [newDocNameAm, setNewDocNameAm] = useState('');
+  const [newDocNameOm, setNewDocNameOm] = useState('');
   const [newDocRoleEn, setNewDocRoleEn] = useState('Internal Medicine Specialist');
   const [newDocSpecialty, setNewDocSpecialty] = useState('');
   const [newDocLangs, setNewDocLangs] = useState('Amharic · English');
@@ -239,9 +261,16 @@ export function AdminPage() {
 
   const [editingDoctorSlug, setEditingDoctorSlug] = useState<string | null>(null);
   const [editingDoctorName, setEditingDoctorName] = useState('');
+  const [editingDoctorNameAm, setEditingDoctorNameAm] = useState('');
+  const [editingDoctorNameOm, setEditingDoctorNameOm] = useState('');
   const [editingDoctorRole, setEditingDoctorRole] = useState('');
   const [editingDoctorSpecialty, setEditingDoctorSpecialty] = useState('');
   const [editingDoctorLangs, setEditingDoctorLangs] = useState('');
+
+  // Blocking / assignment conflict resolution banner
+  const [blockingConflict, setBlockingConflict] = useState<BlockingConflictState | null>(null);
+  const [resolvingConflictId, setResolvingConflictId] = useState<string | null>(null);
+  const [savingCatalog, setSavingCatalog] = useState(false);
 
   // Schedule, Breaks, Time Off, Closed Dates & Settings state
   const [scheduleScopeDoctor, setScheduleScopeDoctor] = useState<string>('global');
@@ -354,6 +383,10 @@ export function AdminPage() {
   }, []);
 
   useEffect(() => {
+    activeUserIdRef.current = user?.id ?? null;
+  }, [user]);
+
+  useEffect(() => {
     if (!isSupabaseClientConfigured) {
       setAuthLoading(false);
       return;
@@ -364,21 +397,42 @@ export function AdminPage() {
     supabase.auth.getSession().then(({data, error}) => {
       if (!mounted) return;
       if (error) setAuthError(error.message);
-      setUser(data.session?.user ?? null);
+      const nextUser = data.session?.user ?? null;
+      if (nextUser) {
+        setUser((prev) => (prev?.id === nextUser.id ? prev : nextUser));
+      } else if (!activeUserIdRef.current) {
+        setUser(null);
+      }
       setAuthLoading(false);
     });
 
     const {data: listener} = supabase.auth.onAuthStateChange((event, session) => {
       if (!mounted) return;
       if (event === 'SIGNED_OUT') {
+        const wasManual = manualSignOutRef.current;
+        manualSignOutRef.current = false;
         setUser(null);
         setStaffProfile(null);
         setStaffLookupError('');
         setAppointments([]);
         setAuthLoading(false);
+        if (!wasManual) {
+          setAuthError('Your staff session expired or was cleared. Please sign in again.');
+        }
         return;
       }
-      setUser(session?.user ?? null);
+
+      if (event === 'INITIAL_SESSION' && !session?.user && activeUserIdRef.current) {
+        return;
+      }
+
+      const nextUser = session?.user ?? null;
+      if (nextUser) {
+        setAuthError('');
+        setUser((prev) => (prev?.id === nextUser.id ? prev : nextUser));
+      } else if (!activeUserIdRef.current) {
+        setUser(null);
+      }
       setAuthLoading(false);
     });
 
@@ -450,10 +504,53 @@ export function AdminPage() {
     return map;
   }, [doctorServices]);
 
+  const doctorsByService = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const ds of doctorServices) {
+      if (!map.has(ds.service_slug)) map.set(ds.service_slug, new Set());
+      map.get(ds.service_slug)!.add(ds.doctor_slug);
+    }
+    return map;
+  }, [doctorServices]);
+
+  const hasActiveGlobalRule = useMemo(
+    () => rules.some((r) => r.doctor_slug === null && r.is_active),
+    [rules],
+  );
+
+  const doctorHasSchedule = useCallback(
+    (doctorSlug: string) => {
+      const customRules = rules.filter((r) => r.doctor_slug === doctorSlug);
+      if (customRules.length > 0) {
+        return customRules.some((r) => r.is_active);
+      }
+      return hasActiveGlobalRule;
+    },
+    [rules, hasActiveGlobalRule],
+  );
+
+  const activeDoctorMap = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const d of doctors) {
+      map.set(d.slug, Boolean(d.is_active));
+    }
+    return map;
+  }, [doctors]);
+
+  const getStaffAccessToken = useCallback(async (): Promise<string> => {
+    const {data} = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (!token) {
+      throw new Error('Staff session missing or expired. Please sign in again.');
+    }
+    return token;
+  }, []);
+
   const handleSignIn = async (e: FormEvent) => {
     e.preventDefault();
     setAuthError('');
     setStaffLookupError('');
+    manualSignOutRef.current = false;
     setSigningIn(true);
     try {
       const {data, error} = await supabase.auth.signInWithPassword({
@@ -473,6 +570,7 @@ export function AdminPage() {
   };
 
   const handleSignOut = async () => {
+    manualSignOutRef.current = true;
     await supabase.auth.signOut();
     setUser(null);
     setStaffProfile(null);
@@ -483,32 +581,136 @@ export function AdminPage() {
   const handleStatusChange = async (id: string, nextStatus: AppointmentStatus) => {
     setFeedback('');
     setErrorBanner('');
-    const {error} = await supabase
-      .from('clinic_appointments')
-      .update({status: nextStatus})
-      .eq('id', id);
-    if (error) {
-      setErrorBanner(error.message);
-      return;
+    try {
+      const token = await getStaffAccessToken();
+      await callAdminActionApi(token, {
+        action: 'update_appointment_status',
+        appointment_id: id,
+        status: nextStatus,
+      });
+      setAppointments((prev) => prev.map((a) => (a.id === id ? {...a, status: nextStatus} : a)));
+      setAffectedAppts((prev) => prev.filter((a) => a.id !== id));
+      setFeedback(`Updated status to ${nextStatus.replace('_', ' ')}.`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to update status.');
     }
-    setAppointments((prev) => prev.map((a) => (a.id === id ? {...a, status: nextStatus} : a)));
-    setAffectedAppts((prev) => prev.filter((a) => a.id !== id));
-    setFeedback(`Updated status to ${nextStatus.replace('_', ' ')}.`);
+  };
+
+  const handleCreateService = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorBanner('');
+    setFeedback('');
+    setSavingCatalog(true);
+    try {
+      const token = await getStaffAccessToken();
+      const res = await callAdminActionApi<{
+        service: ServiceRow;
+        assigned_doctor_slugs?: string[];
+      }>(token, {
+        action: 'upsert_service',
+        mode: 'create',
+        category: newSvcCategory,
+        title_en: newSvcTitleEn.trim(),
+        title_am: newSvcTitleAm.trim(),
+        title_om: newSvcTitleOm.trim(),
+        summary_en: newSvcSummaryEn.trim(),
+        duration_minutes: Math.max(5, Number(newSvcDuration) || 30),
+        price: newSvcPrice.trim() === '' ? null : Number(newSvcPrice),
+        doctor_slugs: newSvcDoctorSlugs,
+      });
+
+      setServices((prev) => [...prev, res.service]);
+      if (res.assigned_doctor_slugs && res.assigned_doctor_slugs.length > 0) {
+        setDoctorServices((prev) => [
+          ...prev,
+          ...res.assigned_doctor_slugs!.map((doctor_slug) => ({
+            doctor_slug,
+            service_slug: res.service.slug,
+          })),
+        ]);
+      }
+      setNewSvcTitleEn('');
+      setNewSvcTitleAm('');
+      setNewSvcTitleOm('');
+      setNewSvcDuration(30);
+      setNewSvcPrice('');
+      setNewSvcSummaryEn('');
+      setNewSvcDoctorSlugs([]);
+      setShowAddService(false);
+      setFeedback(`Added service "${res.service.title_en}" (${res.service.slug}).`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to create service.');
+    } finally {
+      setSavingCatalog(false);
+    }
+  };
+
+  const handleSaveService = async (slug: string) => {
+    setErrorBanner('');
+    setFeedback('');
+    setSavingCatalog(true);
+    try {
+      const token = await getStaffAccessToken();
+      const res = await callAdminActionApi<{service: ServiceRow}>(token, {
+        action: 'upsert_service',
+        mode: 'update',
+        slug,
+        category: editingSvcCategory,
+        title_en: editingSvcTitleEn.trim(),
+        title_am: editingSvcTitleAm.trim(),
+        title_om: editingSvcTitleOm.trim(),
+        summary_en: editingSvcSummaryEn.trim(),
+        duration_minutes: Math.max(5, Number(editingSvcDuration) || 30),
+        price: editingSvcPrice.trim() === '' ? null : Number(editingSvcPrice),
+      });
+
+      setServices((prev) => prev.map((s) => (s.slug === slug ? res.service : s)));
+      setEditingServiceSlug(null);
+      setFeedback(`Saved changes to "${res.service.title_en}".`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to save service.');
+    } finally {
+      setSavingCatalog(false);
+    }
   };
 
   const handleToggleService = async (svc: ServiceRow) => {
     setErrorBanner('');
-    const {error} = await supabase
-      .from('clinic_services')
-      .update({is_active: !svc.is_active})
-      .eq('slug', svc.slug);
-    if (error) {
-      setErrorBanner(error.message);
-      return;
+    setFeedback('');
+    setBlockingConflict(null);
+    const nextActive = !svc.is_active;
+
+    const executeToggle = async () => {
+      const token = await getStaffAccessToken();
+      await callAdminActionApi(token, {
+        action: 'toggle_service',
+        slug: svc.slug,
+        is_active: nextActive,
+      });
+      setServices((prev) =>
+        prev.map((s) => (s.slug === svc.slug ? {...s, is_active: nextActive} : s)),
+      );
+      setBlockingConflict(null);
+      setFeedback(
+        `${svc.title_en} is now ${nextActive ? 'active and visible to patients' : 'blocked from patient booking'}.`,
+      );
+    };
+
+    try {
+      await executeToggle();
+    } catch (err) {
+      if (err instanceof AdminBlockConflictError) {
+        setBlockingConflict({
+          targetType: 'service',
+          targetLabel: svc.title_en,
+          message: err.message,
+          affectedAppointments: err.affectedAppointments,
+          retryAction: executeToggle,
+        });
+        return;
+      }
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to update service status.');
     }
-    setServices((prev) =>
-      prev.map((s) => (s.slug === svc.slug ? {...s, is_active: !svc.is_active} : s)),
-    );
   };
 
   const handleCreateDoctor = async (e: FormEvent) => {
@@ -517,194 +719,234 @@ export function AdminPage() {
     setFeedback('');
     const nameEn = newDocNameEn.trim();
     if (nameEn.length < 2) {
-      setErrorBanner('Enter the doctor full name.');
+      setErrorBanner('Enter the doctor full name in English.');
       return;
     }
-
-    const slug = slugifyDoctorName(nameEn);
-    const nextOrder =
-      doctors.reduce((max, d) => Math.max(max, Number(d.display_order) || 0), 0) + 1;
-
-    const {data: insertedDoc, error} = await supabase
-      .from('clinic_doctors')
-      .insert({
-        slug,
+    setSavingCatalog(true);
+    try {
+      const token = await getStaffAccessToken();
+      const res = await callAdminActionApi<{
+        doctor: DoctorRow;
+        assigned_service_slugs?: string[];
+      }>(token, {
+        action: 'upsert_doctor',
+        mode: 'create',
         full_name_en: nameEn,
         full_name_am: newDocNameAm.trim() || nameEn,
-        full_name_om: nameEn,
+        full_name_om: newDocNameOm.trim() || nameEn,
         role_en: newDocRoleEn.trim() || 'Internal Medicine Specialist',
-        role_am: newDocRoleEn.trim() || 'የውስጥ ደዌ ስፔሻሊስት',
-        role_om: newDocRoleEn.trim() || 'Ispeeshaalistii Yaala Keessoo',
         specialty_slug: newDocSpecialty || null,
         languages_en: newDocLangs.trim() || 'Amharic · English',
-        is_placeholder: false,
-        display_order: nextOrder,
-        is_active: true,
-      })
-      .select('*')
-      .single();
+        service_slugs: newDocServices,
+      });
 
-    if (error) {
-      setErrorBanner(error.message);
-      return;
-    }
-
-    if (newDocServices.length > 0) {
-      const {error: dsErr} = await supabase.from('clinic_doctor_services').insert(
-        newDocServices.map((svcSlug) => ({
-          doctor_slug: slug,
-          service_slug: svcSlug,
-        })),
-      );
-      if (dsErr) {
-        setErrorBanner(dsErr.message);
-      } else {
+      setDoctors((prev) => [...prev, res.doctor]);
+      if (res.assigned_service_slugs && res.assigned_service_slugs.length > 0) {
         setDoctorServices((prev) => [
           ...prev,
-          ...newDocServices.map((service_slug) => ({doctor_slug: slug, service_slug})),
+          ...res.assigned_service_slugs!.map((service_slug) => ({
+            doctor_slug: res.doctor.slug,
+            service_slug,
+          })),
         ]);
       }
+      setNewDocNameEn('');
+      setNewDocNameAm('');
+      setNewDocNameOm('');
+      setNewDocSpecialty('');
+      setShowAddDoctor(false);
+      setFeedback(`Added ${res.doctor.full_name_en} (${res.doctor.slug}).`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to add doctor.');
+    } finally {
+      setSavingCatalog(false);
     }
-
-    setDoctors((prev) => [...prev, insertedDoc as DoctorRow]);
-    setNewDocNameEn('');
-    setNewDocNameAm('');
-    setNewDocSpecialty('');
-    setShowAddDoctor(false);
-    setFeedback(`Added ${nameEn} to the clinic directory.`);
   };
 
   const handleSaveDoctor = async (slug: string) => {
     setErrorBanner('');
     setFeedback('');
-    const {error} = await supabase
-      .from('clinic_doctors')
-      .update({
+    setSavingCatalog(true);
+    try {
+      const token = await getStaffAccessToken();
+      const res = await callAdminActionApi<{doctor: DoctorRow}>(token, {
+        action: 'upsert_doctor',
+        mode: 'update',
+        slug,
         full_name_en: editingDoctorName.trim(),
+        full_name_am: editingDoctorNameAm.trim() || editingDoctorName.trim(),
+        full_name_om: editingDoctorNameOm.trim() || editingDoctorName.trim(),
         role_en: editingDoctorRole.trim(),
         specialty_slug: editingDoctorSpecialty || null,
         languages_en: editingDoctorLangs.trim(),
-        is_placeholder: editingDoctorName.includes('[CONFIRM]'),
-      })
-      .eq('slug', slug);
-    if (error) {
-      setErrorBanner(error.message);
-      return;
+      });
+
+      setDoctors((prev) => prev.map((d) => (d.slug === slug ? res.doctor : d)));
+      setEditingDoctorSlug(null);
+      setFeedback('Physician profile saved.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to update doctor.');
+    } finally {
+      setSavingCatalog(false);
     }
-    setDoctors((prev) =>
-      prev.map((d) =>
-        d.slug === slug
-          ? {
-              ...d,
-              full_name_en: editingDoctorName.trim(),
-              role_en: editingDoctorRole.trim(),
-              specialty_slug: editingDoctorSpecialty || null,
-              languages_en: editingDoctorLangs.trim(),
-              is_placeholder: editingDoctorName.includes('[CONFIRM]'),
-            }
-          : d,
-      ),
-    );
-    setEditingDoctorSlug(null);
-    setFeedback('Physician profile saved.');
   };
 
   const handleToggleDoctorActive = async (doc: DoctorRow) => {
     setErrorBanner('');
     setFeedback('');
+    setBlockingConflict(null);
     const nextActive = !doc.is_active;
 
-    if (!nextActive) {
-      const todayIso = addisTodayIso();
-      const {data: upcoming, error: checkErr} = await supabase
-        .from('clinic_appointments')
-        .select('reference_code, appointment_date, start_time')
-        .eq('doctor_slug', doc.slug)
-        .gte('appointment_date', todayIso)
-        .in('status', ACTIVE_BOOKING_STATUSES);
+    const executeToggle = async () => {
+      const token = await getStaffAccessToken();
+      await callAdminActionApi(token, {
+        action: 'toggle_doctor',
+        slug: doc.slug,
+        is_active: nextActive,
+      });
+      setDoctors((prev) => prev.map((d) => (d.slug === doc.slug ? {...d, is_active: nextActive} : d)));
+      setBlockingConflict(null);
+      setFeedback(
+        `${doc.full_name_en} is now ${nextActive ? 'active' : 'blocked from new bookings'}.`,
+      );
+    };
 
-      if (checkErr) {
-        setErrorBanner(checkErr.message);
+    try {
+      await executeToggle();
+    } catch (err) {
+      if (err instanceof AdminBlockConflictError) {
+        setBlockingConflict({
+          targetType: 'doctor',
+          targetLabel: doc.full_name_en,
+          message: err.message,
+          affectedAppointments: err.affectedAppointments,
+          retryAction: executeToggle,
+        });
         return;
       }
-
-      if (upcoming && upcoming.length > 0) {
-        const preview = upcoming
-          .slice(0, 3)
-          .map((u) => `${u.reference_code} (${u.appointment_date} ${String(u.start_time).slice(0, 5)})`)
-          .join(', ');
-        setErrorBanner(
-          `Cannot deactivate ${doc.full_name_en}: they have ${upcoming.length} upcoming active appointment(s) [${preview}]. Reassign or cancel them first.`,
-        );
-        return;
-      }
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to toggle doctor status.');
     }
-
-    const {error} = await supabase
-      .from('clinic_doctors')
-      .update({is_active: nextActive})
-      .eq('slug', doc.slug);
-    if (error) {
-      setErrorBanner(error.message);
-      return;
-    }
-    setDoctors((prev) => prev.map((d) => (d.slug === doc.slug ? {...d, is_active: nextActive} : d)));
-    setFeedback(`${doc.full_name_en} is now ${nextActive ? 'active' : 'inactive'}.`);
   };
 
-  const handleToggleDoctorService = async (doc: DoctorRow, svcSlug: string, currentlyAssigned: boolean) => {
+  const handleSetDoctorService = async (
+    doctorSlug: string,
+    serviceSlug: string,
+    nextAssigned: boolean,
+  ) => {
     setErrorBanner('');
     setFeedback('');
+    setBlockingConflict(null);
 
-    if (currentlyAssigned) {
-      const todayIso = addisTodayIso();
-      const {data: upcoming, error: checkErr} = await supabase
-        .from('clinic_appointments')
-        .select('reference_code, appointment_date, start_time')
-        .eq('doctor_slug', doc.slug)
-        .eq('service_slug', svcSlug)
-        .gte('appointment_date', todayIso)
-        .in('status', ACTIVE_BOOKING_STATUSES);
+    const executeSet = async () => {
+      const token = await getStaffAccessToken();
+      await callAdminActionApi(token, {
+        action: 'set_doctor_service',
+        doctor_slug: doctorSlug,
+        service_slug: serviceSlug,
+        assigned: nextAssigned,
+      });
 
-      if (checkErr) {
-        setErrorBanner(checkErr.message);
-        return;
-      }
-
-      if (upcoming && upcoming.length > 0) {
-        const preview = upcoming
-          .slice(0, 3)
-          .map((u) => `${u.reference_code} (${u.appointment_date})`)
-          .join(', ');
-        setErrorBanner(
-          `Cannot remove "${svcSlug}" from ${doc.full_name_en}: ${upcoming.length} upcoming appointment(s) require this service [${preview}]. Reassign or cancel them first.`,
+      setDoctorServices((prev) => {
+        const filtered = prev.filter(
+          (ds) => !(ds.doctor_slug === doctorSlug && ds.service_slug === serviceSlug),
         );
-        return;
-      }
-
-      const {error} = await supabase
-        .from('clinic_doctor_services')
-        .delete()
-        .eq('doctor_slug', doc.slug)
-        .eq('service_slug', svcSlug);
-      if (error) {
-        setErrorBanner(error.message);
-        return;
-      }
-      setDoctorServices((prev) =>
-        prev.filter((ds) => !(ds.doctor_slug === doc.slug && ds.service_slug === svcSlug)),
+        return nextAssigned ? [...filtered, {doctor_slug: doctorSlug, service_slug: serviceSlug}] : filtered;
+      });
+      setBlockingConflict(null);
+      const docLabel = doctorNameBySlug.get(doctorSlug) || doctorSlug;
+      setFeedback(
+        nextAssigned
+          ? `Assigned ${serviceSlug} to ${docLabel}.`
+          : `Removed ${serviceSlug} from ${docLabel}.`,
       );
-      setFeedback(`Removed ${svcSlug} from ${doc.full_name_en}.`);
-    } else {
-      const {error} = await supabase
-        .from('clinic_doctor_services')
-        .insert({doctor_slug: doc.slug, service_slug: svcSlug});
-      if (error) {
-        setErrorBanner(error.message);
+    };
+
+    try {
+      await executeSet();
+    } catch (err) {
+      if (err instanceof AdminBlockConflictError) {
+        setBlockingConflict({
+          targetType: 'assignment',
+          targetLabel: `${doctorNameBySlug.get(doctorSlug) || doctorSlug} · ${serviceSlug}`,
+          message: err.message,
+          affectedAppointments: err.affectedAppointments,
+          retryAction: executeSet,
+        });
         return;
       }
-      setDoctorServices((prev) => [...prev, {doctor_slug: doc.slug, service_slug: svcSlug}]);
-      setFeedback(`Assigned ${svcSlug} to ${doc.full_name_en}.`);
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to update assignment.');
+    }
+  };
+
+  const handleReassignConflictAppointment = async (appt: AffectedAppointmentItem) => {
+    setErrorBanner('');
+    setFeedback('');
+    setResolvingConflictId(appt.id);
+    try {
+      const token = await getStaffAccessToken();
+      const result = await reassignAppointmentStaffApi(token, appt.id);
+      const nextDocSlug = result.appointment.doctor_slug;
+
+      setAppointments((prev) =>
+        prev.map((a) => (a.id === appt.id ? {...a, doctor_slug: nextDocSlug} : a)),
+      );
+      setBlockingConflict((prev) =>
+        prev
+          ? {
+              ...prev,
+              affectedAppointments: prev.affectedAppointments.filter((a) => a.id !== appt.id),
+            }
+          : null,
+      );
+      setFeedback(
+        `Reassigned ${appt.reference_code} to ${result.assigned_doctor_name}. ${
+          result.notified ? 'Telegram notification sent.' : 'No Telegram linked — notify by phone.'
+        }`,
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : 'No free qualified doctor available for this slot — cancel & notify instead.',
+      );
+    } finally {
+      setResolvingConflictId(null);
+    }
+  };
+
+  const handleCancelConflictAppointment = async (appt: AffectedAppointmentItem) => {
+    setErrorBanner('');
+    setFeedback('');
+    setResolvingConflictId(appt.id);
+    try {
+      const token = await getStaffAccessToken();
+      const res = await callAdminActionApi<{notified: boolean}>(token, {
+        action: 'cancel_and_notify',
+        appointment_id: appt.id,
+        reason: `Schedule / catalog update (${blockingConflict?.targetLabel || 'clinic update'})`,
+      });
+      setAppointments((prev) =>
+        prev.map((a) => (a.id === appt.id ? {...a, status: 'cancelled'} : a)),
+      );
+      setBlockingConflict((prev) =>
+        prev
+          ? {
+              ...prev,
+              affectedAppointments: prev.affectedAppointments.filter((a) => a.id !== appt.id),
+            }
+          : null,
+      );
+      setFeedback(
+        `Cancelled ${appt.reference_code}. ${
+          res.notified
+            ? 'Cancellation message sent on Telegram.'
+            : 'No Telegram chat linked — notify patient by phone.'
+        }`,
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to cancel appointment.');
+    } finally {
+      setResolvingConflictId(null);
     }
   };
 
@@ -1630,282 +1872,744 @@ export function AdminPage() {
         )}
 
         {tab === 'catalog' && (
-          <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-            <div className="lg:col-span-2 rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
-              <h2 className="text-base font-bold">Core Clinical Services</h2>
-              <div className="space-y-3">
-                {services.map((svc) => (
-                  <div
-                    key={svc.slug}
-                    className="flex items-center justify-between gap-4 rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-3.5"
-                  >
-                    <div>
-                      <p className="text-sm font-bold">{svc.title_en}</p>
-                      <p className="text-xs text-[#575758] dark:text-[#94A3B8] tabular-nums">
-                        {svc.category} · {svc.duration_minutes} mins
+          <div className="space-y-6">
+            {blockingConflict && (
+              <div
+                role="alert"
+                className="rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 p-5 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle
+                      className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
+                    <div className="space-y-1">
+                      <p className="text-sm font-bold text-amber-950 dark:text-amber-200">
+                        Action Blocked — {blockingConflict.affectedAppointments.length} Upcoming
+                        Appointment(s) Affected ({blockingConflict.targetLabel})
+                      </p>
+                      <p className="text-xs text-amber-900 dark:text-amber-300">
+                        {blockingConflict.message}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleService(svc)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                        svc.is_active
-                          ? 'bg-[#EAF3FA] dark:bg-[#1A2942] text-[#1172B0] dark:text-[#60A5FA]'
-                          : 'bg-gray-100 dark:bg-slate-800 text-[#575758] dark:text-[#94A3B8]'
-                      }`}
-                    >
-                      {svc.is_active ? 'Active' : 'Hidden'}
-                    </button>
                   </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="lg:col-span-3 rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-5">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-base font-bold">Doctors & Service Assignments</h2>
-                  <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
-                    A doctor is bookable online only when active and assigned to at least one
-                    service.
-                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setBlockingConflict(null)}
+                    aria-label="Dismiss conflict alert"
+                    className="p-1 text-amber-900 dark:text-amber-300 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowAddDoctor((v) => !v)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-xs font-semibold cursor-pointer shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Add Doctor</span>
-                </button>
-              </div>
 
-              {showAddDoctor && (
-                <form
-                  onSubmit={handleCreateDoctor}
-                  className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-[#F4F7FA] dark:bg-[#1A2942] p-4 space-y-3"
-                >
-                  <p className="text-xs font-bold">New Physician Profile</p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <input
-                      type="text"
-                      required
-                      value={newDocNameEn}
-                      onChange={(e) => setNewDocNameEn(e.target.value)}
-                      placeholder="Full Name (English) *"
-                      className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
-                    />
-                    <input
-                      type="text"
-                      value={newDocNameAm}
-                      onChange={(e) => setNewDocNameAm(e.target.value)}
-                      placeholder="Full Name (Amharic, optional)"
-                      className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
-                    />
-                    <input
-                      type="text"
-                      value={newDocRoleEn}
-                      onChange={(e) => setNewDocRoleEn(e.target.value)}
-                      placeholder="Role / Title"
-                      className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
-                    />
-                    <select
-                      value={newDocSpecialty}
-                      onChange={(e) => setNewDocSpecialty(e.target.value)}
-                      className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
-                    >
-                      <option value="">General Internal Medicine</option>
-                      {SPECIALIST_CLINICS.map((sp) => (
-                        <option key={sp.slug} value={sp.slug}>
-                          {sp.nameEn}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      value={newDocLangs}
-                      onChange={(e) => setNewDocLangs(e.target.value)}
-                      placeholder="Languages (e.g. Amharic · English)"
-                      className="sm:col-span-2 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
-                    />
-                  </div>
-                  <div>
-                    <p className="text-[11px] font-semibold mb-1.5">Assign Services:</p>
-                    <div className="flex flex-wrap gap-3">
-                      {services.map((svc) => {
-                        const checked = newDocServices.includes(svc.slug);
-                        return (
-                          <label
-                            key={svc.slug}
-                            className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                {blockingConflict.affectedAppointments.length > 0 ? (
+                  <div className="space-y-2">
+                    {blockingConflict.affectedAppointments.map((appt) => (
+                      <div
+                        key={appt.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white dark:bg-[#131F33] border border-amber-200 dark:border-amber-800 px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="space-y-0.5">
+                          <p className="font-bold tabular-nums">
+                            {appt.reference_code} · {appt.appointment_date}{' '}
+                            {String(appt.start_time).slice(0, 5)} · {appt.patient_name}
+                          </p>
+                          <p className="text-[#575758] dark:text-[#94A3B8] tabular-nums">
+                            {appt.patient_phone} · {appt.service_slug || appt.specialty_slug || 'visit'} ·{' '}
+                            {appt.status}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {blockingConflict.targetType !== 'service' && (
+                            <button
+                              type="button"
+                              disabled={resolvingConflictId === appt.id}
+                              onClick={() => void handleReassignConflictAppointment(appt)}
+                              className="px-3 py-1.5 rounded-lg bg-[#1172B0] hover:bg-[#0D5D91] text-white font-semibold cursor-pointer disabled:opacity-50"
+                            >
+                              {resolvingConflictId === appt.id ? 'Working...' : 'Reassign Doctor'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={resolvingConflictId === appt.id}
+                            onClick={() => void handleCancelConflictAppointment(appt)}
+                            className="px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 font-semibold cursor-pointer disabled:opacity-50"
                           >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={(e) => {
-                                if (e.target.checked) {
-                                  setNewDocServices((prev) => [...prev, svc.slug]);
-                                } else {
-                                  setNewDocServices((prev) => prev.filter((s) => s !== svc.slug));
-                                }
-                              }}
-                              className="rounded border-[#DCE7F3] text-[#1172B0]"
-                            />
-                            <span>{svc.title_en}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-                  <div className="flex gap-2">
-                    <button
-                      type="submit"
-                      className="px-3.5 py-1.5 rounded-lg bg-[#1172B0] text-white text-xs font-semibold cursor-pointer"
-                    >
-                      Create Doctor
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowAddDoctor(false)}
-                      className="px-3 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              <div className="space-y-3">
-                {doctors.map((doc) => {
-                  const assignedSet = servicesByDoctor.get(doc.slug) || new Set<string>();
-                  return (
-                    <div
-                      key={doc.slug}
-                      className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-4 space-y-3"
-                    >
-                      {editingDoctorSlug === doc.slug ? (
-                        <div className="space-y-2.5">
-                          <input
-                            type="text"
-                            value={editingDoctorName}
-                            onChange={(e) => setEditingDoctorName(e.target.value)}
-                            placeholder="Doctor Name"
-                            className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-sm"
-                          />
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            <input
-                              type="text"
-                              value={editingDoctorRole}
-                              onChange={(e) => setEditingDoctorRole(e.target.value)}
-                              placeholder="Role / Title"
-                              className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
-                            />
-                            <select
-                              value={editingDoctorSpecialty}
-                              onChange={(e) => setEditingDoctorSpecialty(e.target.value)}
-                              className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
-                            >
-                              <option value="">General Internal Medicine</option>
-                              {SPECIALIST_CLINICS.map((sp) => (
-                                <option key={sp.slug} value={sp.slug}>
-                                  {sp.nameEn}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                          <input
-                            type="text"
-                            value={editingDoctorLangs}
-                            onChange={(e) => setEditingDoctorLangs(e.target.value)}
-                            placeholder="Languages"
-                            className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
-                          />
-                          <div className="flex gap-2">
-                            <button
-                              type="button"
-                              onClick={() => void handleSaveDoctor(doc.slug)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#1172B0] text-white text-xs font-semibold cursor-pointer"
-                            >
-                              <Check className="w-3.5 h-3.5" />
-                              <span>Save</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setEditingDoctorSlug(null)}
-                              className="px-3 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs cursor-pointer"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="flex items-start justify-between gap-3">
-                          <div>
-                            <p className="text-sm font-bold">{doc.full_name_en}</p>
-                            <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
-                              {doc.role_en}
-                              {doc.specialty_slug ? ` · ${doc.specialty_slug}` : ''} ·{' '}
-                              {doc.languages_en}
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => void handleToggleDoctorActive(doc)}
-                              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                                doc.is_active
-                                  ? 'bg-[#EAF3FA] dark:bg-[#1A2942] text-[#1172B0] dark:text-[#60A5FA]'
-                                  : 'bg-gray-100 dark:bg-slate-800 text-[#575758] dark:text-[#94A3B8]'
-                              }`}
-                            >
-                              {doc.is_active ? 'Active' : 'Inactive'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingDoctorSlug(doc.slug);
-                                setEditingDoctorName(doc.full_name_en);
-                                setEditingDoctorRole(doc.role_en);
-                                setEditingDoctorSpecialty(doc.specialty_slug || '');
-                                setEditingDoctorLangs(doc.languages_en);
-                              }}
-                              className="px-2.5 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs font-semibold hover:border-[#1172B0] cursor-pointer"
-                            >
-                              Edit
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="pt-2 border-t border-[#DCE7F3]/70 dark:border-[#24344D]">
-                        <p className="text-[11px] font-semibold text-[#575758] dark:text-[#94A3B8] mb-1.5">
-                          Assigned Services ({assignedSet.size}):
-                        </p>
-                        <div className="flex flex-wrap gap-x-4 gap-y-1.5">
-                          {services.map((svc) => {
-                            const checked = assignedSet.has(svc.slug);
-                            return (
-                              <label
-                                key={svc.slug}
-                                className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() =>
-                                    void handleToggleDoctorService(doc, svc.slug, checked)
-                                  }
-                                  className="rounded border-[#DCE7F3] text-[#1172B0]"
-                                />
-                                <span>{svc.title_en}</span>
-                              </label>
-                            );
-                          })}
+                            Cancel & Notify Patient
+                          </button>
                         </div>
                       </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 px-3.5 py-2.5 text-xs">
+                    <span className="font-semibold text-emerald-900 dark:text-emerald-200">
+                      All conflicting appointments resolved. Click to complete your change now.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void blockingConflict.retryAction()}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white font-semibold cursor-pointer"
+                    >
+                      Complete Action Now
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* LEFT COLUMN: CLINICAL SERVICES */}
+              <div className="lg:col-span-6 rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-bold">Clinical Services</h2>
+                    <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
+                      Services with 0 active assigned doctors or blocked status are hidden from
+                      patients.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddService((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-xs font-semibold cursor-pointer shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Add Service</span>
+                  </button>
+                </div>
+
+                {showAddService && (
+                  <form
+                    onSubmit={handleCreateService}
+                    className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-[#F4F7FA] dark:bg-[#1A2942] p-4 space-y-3"
+                  >
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-bold">New Clinical Service</p>
+                      {newSvcTitleEn.trim() && (
+                        <span className="text-[11px] text-[#575758] dark:text-[#94A3B8]">
+                          Slug: <code>{slugPreview(newSvcTitleEn, 'service')}</code>
+                        </span>
+                      )}
                     </div>
-                  );
-                })}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <input
+                        type="text"
+                        required
+                        value={newSvcTitleEn}
+                        onChange={(e) => setNewSvcTitleEn(e.target.value)}
+                        placeholder="Name (English) *"
+                        className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={newSvcTitleAm}
+                        onChange={(e) => setNewSvcTitleAm(e.target.value)}
+                        placeholder="Name (Amharic)"
+                        className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={newSvcTitleOm}
+                        onChange={(e) => setNewSvcTitleOm(e.target.value)}
+                        placeholder="Name (Oromo)"
+                        className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <select
+                        value={newSvcCategory}
+                        onChange={(e) =>
+                          setNewSvcCategory(
+                            e.target.value as 'consultation' | 'lab' | 'visa' | 'imaging',
+                          )
+                        }
+                        className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                      >
+                        <option value="consultation">Consultation</option>
+                        <option value="lab">Laboratory</option>
+                        <option value="visa">Visa Medical</option>
+                        <option value="imaging">Imaging / Ultrasound</option>
+                      </select>
+                      <input
+                        type="number"
+                        min={5}
+                        max={240}
+                        step={5}
+                        required
+                        value={newSvcDuration}
+                        onChange={(e) => setNewSvcDuration(Number(e.target.value))}
+                        placeholder="Duration (mins) *"
+                        className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs tabular-nums"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={newSvcPrice}
+                        onChange={(e) => setNewSvcPrice(e.target.value)}
+                        placeholder="Price ETB (optional)"
+                        className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs tabular-nums"
+                      />
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={newSvcSummaryEn}
+                      onChange={(e) => setNewSvcSummaryEn(e.target.value)}
+                      placeholder="Short patient description (optional)"
+                      className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                    />
+                    <div>
+                      <p className="text-[11px] font-semibold mb-1.5">Assign Qualified Doctors:</p>
+                      <div className="flex flex-wrap gap-3">
+                        {doctors.map((doc) => {
+                          const checked = newSvcDoctorSlugs.includes(doc.slug);
+                          return (
+                            <label
+                              key={doc.slug}
+                              className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setNewSvcDoctorSlugs((prev) => [...prev, doc.slug]);
+                                  } else {
+                                    setNewSvcDoctorSlugs((prev) =>
+                                      prev.filter((d) => d !== doc.slug),
+                                    );
+                                  }
+                                }}
+                                className="rounded border-[#DCE7F3] text-[#1172B0]"
+                              />
+                              <span>{doc.full_name_en}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="submit"
+                        disabled={savingCatalog}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#1172B0] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {savingCatalog ? 'Saving...' : 'Create Service'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddService(false)}
+                        className="px-3 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                <div className="space-y-3">
+                  {services.map((svc) => {
+                    const assignedDocSet = doctorsByService.get(svc.slug) || new Set<string>();
+                    const bookableDocCount = Array.from(assignedDocSet).filter(
+                      (docSlug) => activeDoctorMap.get(docSlug) && doctorHasSchedule(docSlug),
+                    ).length;
+
+                    return (
+                      <div
+                        key={svc.slug}
+                        className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-4 space-y-3"
+                      >
+                        {editingServiceSlug === svc.slug ? (
+                          <div className="space-y-2.5">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <input
+                                type="text"
+                                value={editingSvcTitleEn}
+                                onChange={(e) => setEditingSvcTitleEn(e.target.value)}
+                                placeholder="English Name *"
+                                className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2.5 py-1.5 text-xs"
+                              />
+                              <input
+                                type="text"
+                                value={editingSvcTitleAm}
+                                onChange={(e) => setEditingSvcTitleAm(e.target.value)}
+                                placeholder="Amharic Name"
+                                className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2.5 py-1.5 text-xs"
+                              />
+                              <input
+                                type="text"
+                                value={editingSvcTitleOm}
+                                onChange={(e) => setEditingSvcTitleOm(e.target.value)}
+                                placeholder="Oromo Name"
+                                className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2.5 py-1.5 text-xs"
+                              />
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <select
+                                value={editingSvcCategory}
+                                onChange={(e) =>
+                                  setEditingSvcCategory(
+                                    e.target.value as 'consultation' | 'lab' | 'visa' | 'imaging',
+                                  )
+                                }
+                                className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2.5 py-1.5 text-xs"
+                              >
+                                <option value="consultation">Consultation</option>
+                                <option value="lab">Laboratory</option>
+                                <option value="visa">Visa Medical</option>
+                                <option value="imaging">Imaging / Ultrasound</option>
+                              </select>
+                              <input
+                                type="number"
+                                min={5}
+                                max={240}
+                                value={editingSvcDuration}
+                                onChange={(e) => setEditingSvcDuration(Number(e.target.value))}
+                                placeholder="Minutes"
+                                className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2.5 py-1.5 text-xs tabular-nums"
+                              />
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.01"
+                                value={editingSvcPrice}
+                                onChange={(e) => setEditingSvcPrice(e.target.value)}
+                                placeholder="Price ETB"
+                                className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2.5 py-1.5 text-xs tabular-nums"
+                              />
+                            </div>
+                            <textarea
+                              rows={2}
+                              value={editingSvcSummaryEn}
+                              onChange={(e) => setEditingSvcSummaryEn(e.target.value)}
+                              placeholder="Service description"
+                              className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2.5 py-1.5 text-xs"
+                            />
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                disabled={savingCatalog}
+                                onClick={() => void handleSaveService(svc.slug)}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#1172B0] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                <span>Save</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingServiceSlug(null)}
+                                className="px-3 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="text-sm font-bold">{svc.title_en}</p>
+                                {bookableDocCount === 0 && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-amber-100 dark:bg-amber-950/60 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                    <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+                                    No bookable doctor
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-[#575758] dark:text-[#94A3B8] tabular-nums">
+                                {svc.category} · {svc.duration_minutes} mins
+                                {svc.price !== null && svc.price !== undefined
+                                  ? ` · ${svc.price} ETB`
+                                  : ''}{' '}
+                                · {assignedDocSet.size}{' '}
+                                {assignedDocSet.size === 1 ? 'doctor' : 'doctors'} assigned
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleService(svc)}
+                                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                                  svc.is_active
+                                    ? 'bg-[#EAF3FA] dark:bg-[#1A2942] text-[#1172B0] dark:text-[#60A5FA]'
+                                    : 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+                                }`}
+                              >
+                                {svc.is_active ? 'Active' : 'Blocked'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingServiceSlug(svc.slug);
+                                  setEditingSvcTitleEn(svc.title_en);
+                                  setEditingSvcTitleAm(svc.title_am || '');
+                                  setEditingSvcTitleOm(svc.title_om || '');
+                                  setEditingSvcCategory(
+                                    (['consultation', 'lab', 'visa', 'imaging'].includes(svc.category)
+                                      ? svc.category
+                                      : 'consultation') as
+                                      | 'consultation'
+                                      | 'lab'
+                                      | 'visa'
+                                      | 'imaging',
+                                  );
+                                  setEditingSvcDuration(svc.duration_minutes);
+                                  setEditingSvcPrice(
+                                    svc.price !== null && svc.price !== undefined
+                                      ? String(svc.price)
+                                      : '',
+                                  );
+                                  setEditingSvcSummaryEn(svc.summary_en || '');
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs font-semibold hover:border-[#1172B0] cursor-pointer"
+                              >
+                                Edit
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="pt-2 border-t border-[#DCE7F3]/70 dark:border-[#24344D]">
+                          <p className="text-[11px] font-semibold text-[#575758] dark:text-[#94A3B8] mb-1.5">
+                            Assigned Doctors ({assignedDocSet.size}):
+                          </p>
+                          <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                            {doctors.map((doc) => {
+                              const checked = assignedDocSet.has(doc.slug);
+                              return (
+                                <label
+                                  key={doc.slug}
+                                  className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      void handleSetDoctorService(doc.slug, svc.slug, !checked)
+                                    }
+                                    className="rounded border-[#DCE7F3] text-[#1172B0]"
+                                  />
+                                  <span className={!doc.is_active ? 'line-through opacity-60' : ''}>
+                                    {doc.full_name_en}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* RIGHT COLUMN: DOCTORS & SERVICE ASSIGNMENTS */}
+              <div className="lg:col-span-6 rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-bold">Doctors & Service Assignments</h2>
+                    <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
+                      A doctor is bookable online only when active, scheduled, and assigned to at
+                      least one service.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddDoctor((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-xs font-semibold cursor-pointer shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Add Doctor</span>
+                  </button>
+                </div>
+
+                {showAddDoctor && (
+                  <form
+                    onSubmit={handleCreateDoctor}
+                    className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-[#F4F7FA] dark:bg-[#1A2942] p-4 space-y-3"
+                  >
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-bold">New Physician Profile</p>
+                      {newDocNameEn.trim() && (
+                        <span className="text-[11px] text-[#575758] dark:text-[#94A3B8]">
+                          Slug: <code>{slugPreview(newDocNameEn, 'physician', 'doc-')}</code>
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <input
+                        type="text"
+                        required
+                        value={newDocNameEn}
+                        onChange={(e) => setNewDocNameEn(e.target.value)}
+                        placeholder="Full Name (English) *"
+                        className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={newDocNameAm}
+                        onChange={(e) => setNewDocNameAm(e.target.value)}
+                        placeholder="Full Name (Amharic)"
+                        className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={newDocNameOm}
+                        onChange={(e) => setNewDocNameOm(e.target.value)}
+                        placeholder="Full Name (Oromo)"
+                        className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <input
+                        type="text"
+                        value={newDocRoleEn}
+                        onChange={(e) => setNewDocRoleEn(e.target.value)}
+                        placeholder="Role / Title"
+                        className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                      />
+                      <select
+                        value={newDocSpecialty}
+                        onChange={(e) => setNewDocSpecialty(e.target.value)}
+                        className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                      >
+                        <option value="">General Internal Medicine</option>
+                        {SPECIALIST_CLINICS.map((sp) => (
+                          <option key={sp.slug} value={sp.slug}>
+                            {sp.nameEn}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={newDocLangs}
+                        onChange={(e) => setNewDocLangs(e.target.value)}
+                        placeholder="Languages (e.g. Amharic · English)"
+                        className="sm:col-span-2 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <p className="text-[11px] font-semibold mb-1.5">Assign Services:</p>
+                      <div className="flex flex-wrap gap-3">
+                        {services.map((svc) => {
+                          const checked = newDocServices.includes(svc.slug);
+                          return (
+                            <label
+                              key={svc.slug}
+                              className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setNewDocServices((prev) => [...prev, svc.slug]);
+                                  } else {
+                                    setNewDocServices((prev) =>
+                                      prev.filter((s) => s !== svc.slug),
+                                    );
+                                  }
+                                }}
+                                className="rounded border-[#DCE7F3] text-[#1172B0]"
+                              />
+                              <span>{svc.title_en}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="submit"
+                        disabled={savingCatalog}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#1172B0] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {savingCatalog ? 'Saving...' : 'Create Doctor'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddDoctor(false)}
+                        className="px-3 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                <div className="space-y-3">
+                  {doctors.map((doc) => {
+                    const assignedSet = servicesByDoctor.get(doc.slug) || new Set<string>();
+                    const hasSched = doctorHasSchedule(doc.slug);
+
+                    return (
+                      <div
+                        key={doc.slug}
+                        className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-4 space-y-3"
+                      >
+                        {editingDoctorSlug === doc.slug ? (
+                          <div className="space-y-2.5">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <input
+                                type="text"
+                                value={editingDoctorName}
+                                onChange={(e) => setEditingDoctorName(e.target.value)}
+                                placeholder="Name (English)"
+                                className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
+                              />
+                              <input
+                                type="text"
+                                value={editingDoctorNameAm}
+                                onChange={(e) => setEditingDoctorNameAm(e.target.value)}
+                                placeholder="Name (Amharic)"
+                                className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
+                              />
+                              <input
+                                type="text"
+                                value={editingDoctorNameOm}
+                                onChange={(e) => setEditingDoctorNameOm(e.target.value)}
+                                placeholder="Name (Oromo)"
+                                className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
+                              />
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <input
+                                type="text"
+                                value={editingDoctorRole}
+                                onChange={(e) => setEditingDoctorRole(e.target.value)}
+                                placeholder="Role / Title"
+                                className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
+                              />
+                              <select
+                                value={editingDoctorSpecialty}
+                                onChange={(e) => setEditingDoctorSpecialty(e.target.value)}
+                                className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
+                              >
+                                <option value="">General Internal Medicine</option>
+                                {SPECIALIST_CLINICS.map((sp) => (
+                                  <option key={sp.slug} value={sp.slug}>
+                                    {sp.nameEn}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <input
+                              type="text"
+                              value={editingDoctorLangs}
+                              onChange={(e) => setEditingDoctorLangs(e.target.value)}
+                              placeholder="Languages"
+                              className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
+                            />
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                disabled={savingCatalog}
+                                onClick={() => void handleSaveDoctor(doc.slug)}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#1172B0] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                <span>Save</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingDoctorSlug(null)}
+                                className="px-3 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="text-sm font-bold">{doc.full_name_en}</p>
+                                {assignedSet.size === 0 && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-amber-100 dark:bg-amber-950/60 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                    <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+                                    No service
+                                  </span>
+                                )}
+                                {!hasSched && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-amber-100 dark:bg-amber-950/60 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                    <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+                                    No schedule
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
+                                {doc.role_en}
+                                {doc.specialty_slug ? ` · ${doc.specialty_slug}` : ''} ·{' '}
+                                {doc.languages_en}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleDoctorActive(doc)}
+                                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                                  doc.is_active
+                                    ? 'bg-[#EAF3FA] dark:bg-[#1A2942] text-[#1172B0] dark:text-[#60A5FA]'
+                                    : 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300'
+                                }`}
+                              >
+                                {doc.is_active ? 'Active' : 'Blocked'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingDoctorSlug(doc.slug);
+                                  setEditingDoctorName(doc.full_name_en);
+                                  setEditingDoctorNameAm(doc.full_name_am || '');
+                                  setEditingDoctorNameOm(doc.full_name_om || '');
+                                  setEditingDoctorRole(doc.role_en);
+                                  setEditingDoctorSpecialty(doc.specialty_slug || '');
+                                  setEditingDoctorLangs(doc.languages_en);
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs font-semibold hover:border-[#1172B0] cursor-pointer"
+                              >
+                                Edit
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="pt-2 border-t border-[#DCE7F3]/70 dark:border-[#24344D]">
+                          <p className="text-[11px] font-semibold text-[#575758] dark:text-[#94A3B8] mb-1.5">
+                            Assigned Services ({assignedSet.size}):
+                          </p>
+                          <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                            {services.map((svc) => {
+                              const checked = assignedSet.has(svc.slug);
+                              return (
+                                <label
+                                  key={svc.slug}
+                                  className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      void handleSetDoctorService(doc.slug, svc.slug, !checked)
+                                    }
+                                    className="rounded border-[#DCE7F3] text-[#1172B0]"
+                                  />
+                                  <span className={!svc.is_active ? 'line-through opacity-60' : ''}>
+                                    {svc.title_en}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>
