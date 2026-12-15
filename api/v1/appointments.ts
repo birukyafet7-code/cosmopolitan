@@ -1,6 +1,8 @@
 import {
-  addMinutesToTime,
-  computeAvailability,
+  assignDoctorAndCreateAppointment,
+  SlotConflictError,
+} from '../_lib/assignmentService.js';
+import {
   generateManageToken,
   generateReferenceCode,
   isValidIsoDate,
@@ -33,6 +35,12 @@ interface CreateAppointmentBody {
   notes?: string;
   consent_given?: boolean;
   source?: string;
+}
+
+function defaultServiceSlugForType(bookingType: string): string {
+  if (bookingType === 'visa') return 'visa-medical';
+  if (bookingType === 'lab') return 'diagnostic-lab';
+  return 'internal-medicine';
 }
 
 export default async function handler(req: ApiRequest, res: ApiResponse) {
@@ -76,9 +84,11 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     });
   }
 
-  const doctorSlug =
+  const preferredDoctorSlug =
     body.doctor_slug && body.doctor_slug !== 'any' ? String(body.doctor_slug).trim() : null;
-  const serviceSlug = body.service_slug ? String(body.service_slug).trim() : null;
+  const serviceSlug = body.service_slug
+    ? String(body.service_slug).trim()
+    : defaultServiceSlugForType(bookingType);
   const specialtySlug = body.specialty_slug ? String(body.specialty_slug).trim() : null;
 
   const initData = getHeader(req, 'x-telegram-init-data');
@@ -86,66 +96,42 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   try {
     const supabase = getSupabaseAdmin();
-    const availability = await computeAvailability(
-      supabase,
-      appointmentDate,
-      doctorSlug || 'any',
-    );
-
-    if (availability.is_closed) {
-      return res.status(409).json({detail: availability.closed_reason || 'Clinic closed on date.'});
-    }
-
-    const slot = availability.slots.find((s) => s.time === startTime);
-    if (!slot || !slot.available) {
-      return res.status(409).json({
-        detail: 'That time slot is no longer available. Please pick another time.',
-      });
-    }
-
-    const endTime = addMinutesToTime(startTime, 30);
     const referenceCode = generateReferenceCode(appointmentDate);
     const {raw: rawToken, hash: tokenHash} = generateManageToken();
     const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
 
-    const {data, error} = await supabase.rpc('create_clinic_appointment', {
-      p_reference_code: referenceCode,
-      p_booking_type: bookingType,
-      p_service_slug: serviceSlug,
-      p_specialty_slug: specialtySlug,
-      p_doctor_slug: doctorSlug,
-      p_appointment_date: appointmentDate,
-      p_start_time: startTime,
-      p_end_time: endTime,
-      p_patient_name: fullName,
-      p_patient_phone: normalizedPhone,
-      p_patient_email: String(body.email || '').trim().slice(0, 120),
-      p_telegram_username: String(body.telegram_username || tgUser?.username || '')
+    const {appointment, assignedDoctor} = await assignDoctorAndCreateAppointment(supabase, {
+      referenceCode,
+      bookingType,
+      serviceSlug,
+      specialtySlug,
+      preferredDoctorSlug,
+      appointmentDate,
+      startTime,
+      patientName: fullName,
+      patientPhone: normalizedPhone,
+      patientEmail: String(body.email || '').trim().slice(0, 120),
+      telegramUsername: String(body.telegram_username || tgUser?.username || '')
         .trim()
         .slice(0, 64),
-      p_telegram_chat_id: tgUser ? String(tgUser.user_id) : '',
-      p_preferred_language: preferredLang,
-      p_notes: String(body.notes || '').trim().slice(0, 500),
-      p_consent_given: true,
-      p_manage_token_hash: tokenHash,
-      p_manage_token_expires_at: expiresAt,
-      p_source: tgUser ? 'mini_app' : source,
-      p_max_concurrent: 4,
+      telegramChatId: tgUser ? String(tgUser.user_id) : '',
+      preferredLanguage: preferredLang,
+      notes: String(body.notes || '').trim().slice(0, 500),
+      consentGiven: true,
+      manageTokenHash: tokenHash,
+      manageTokenExpiresAt: expiresAt,
+      source: tgUser ? 'mini_app' : source,
     });
 
-    if (error) {
-      if (String(error.message).includes('SLOT_UNAVAILABLE')) {
-        return res.status(409).json({
-          detail: 'That time slot was just filled. Please choose another open window.',
-        });
-      }
-      return res.status(400).json({detail: error.message});
-    }
-
-    const row = Array.isArray(data) ? data[0] : data;
-    await notifyTelegramBooking(row as Record<string, unknown>);
-    return res.status(201).json(serializeAppointment(row as Record<string, unknown>, rawToken));
+    await notifyTelegramBooking(appointment, assignedDoctor);
+    return res.status(201).json(serializeAppointment(appointment, rawToken, assignedDoctor));
   } catch (err) {
+    if (err instanceof SlotConflictError) {
+      return res.status(409).json({
+        detail: err.message,
+        code: err.code,
+      });
+    }
     return res.status(503).json({
       detail: err instanceof Error ? err.message : 'Booking service temporarily unavailable.',
     });
