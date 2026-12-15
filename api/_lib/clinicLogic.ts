@@ -1,5 +1,43 @@
 import crypto from 'node:crypto';
 import type {SupabaseClient} from '@supabase/supabase-js';
+import {getSiteUrl} from '../../src/config/siteMeta.js';
+
+export const DEFAULT_TELEGRAM_BOT_USERNAME = 'cosmopolitanmedical';
+
+export function getTelegramBotUsername(override?: string): string {
+  const raw =
+    override ||
+    (typeof process !== 'undefined' ? process.env?.TELEGRAM_BOT_USERNAME : '') ||
+    DEFAULT_TELEGRAM_BOT_USERNAME;
+  const cleaned = String(raw || '').trim().replace(/^@+/, '');
+  return cleaned || DEFAULT_TELEGRAM_BOT_USERNAME;
+}
+
+export function getTelegramBotHandle(override?: string): string {
+  return `@${getTelegramBotUsername(override)}`;
+}
+
+export function getTelegramBotUrl(startParam?: string, override?: string): string {
+  const base = `https://t.me/${getTelegramBotUsername(override)}`;
+  const cleanStart = String(startParam || '').trim();
+  return cleanStart ? `${base}?start=${encodeURIComponent(cleanStart)}` : base;
+}
+
+export function getMiniAppUrl(): string {
+  const siteUrl = getSiteUrl();
+  return (process.env.MINI_APP_URL || `${siteUrl}/mini-app`).trim();
+}
+
+export function normalizeTelegramUsername(raw?: string | null): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase();
+  if (!cleaned || !/^[a-z0-9_]{3,64}$/.test(cleaned)) {
+    return cleaned.slice(0, 64);
+  }
+  return cleaned.slice(0, 64);
+}
 
 const ETHIOPIAN_EPOCH = 1724221; // JDN of Meskerem 1, 1 E.C.
 const ETHIOPIAN_MONTHS_EN = [
@@ -241,6 +279,75 @@ export function verifyTelegramInitData(initData: string): VerifiedTelegramUser |
   }
 }
 
+export async function findKnownTelegramChatId(
+  supabase: SupabaseClient,
+  rawUsername?: string | null,
+): Promise<string> {
+  const normalized = normalizeTelegramUsername(rawUsername);
+  const safe = normalized.replace(/[^a-z0-9_]/g, '');
+  if (!safe) return '';
+
+  const {data} = await supabase
+    .from('clinic_appointments')
+    .select('telegram_chat_id, created_at')
+    .or(`telegram_username.ilike.${safe},telegram_username.ilike.@${safe}`)
+    .order('created_at', {ascending: false})
+    .limit(10);
+
+  const match = ((data || []) as Array<{telegram_chat_id?: string}>).find(
+    (r) => String(r.telegram_chat_id || '').trim() !== '',
+  );
+  return match ? String(match.telegram_chat_id).trim() : '';
+}
+
+export async function linkTelegramChatToUsername(
+  supabase: SupabaseClient,
+  rawUsername?: string | null,
+  rawChatId?: string | number | null,
+): Promise<number> {
+  const normalized = normalizeTelegramUsername(rawUsername);
+  const safe = normalized.replace(/[^a-z0-9_]/g, '');
+  const chatId = String(rawChatId || '').trim();
+  if (!safe || !chatId) return 0;
+
+  const {data: rows} = await supabase
+    .from('clinic_appointments')
+    .select('id, telegram_chat_id, telegram_username')
+    .or(`telegram_username.ilike.${safe},telegram_username.ilike.@${safe}`);
+
+  const toUpdate = ((rows || []) as Array<{
+    id: string;
+    telegram_chat_id?: string;
+    telegram_username?: string;
+  }>).filter((r) => !String(r.telegram_chat_id || '').trim());
+
+  if (toUpdate.length === 0) return 0;
+
+  const {error} = await supabase
+    .from('clinic_appointments')
+    .update({
+      telegram_chat_id: chatId,
+      telegram_username: normalized,
+    })
+    .in(
+      'id',
+      toUpdate.map((r) => r.id),
+    );
+
+  return error ? 0 : toUpdate.length;
+}
+
+export async function resolvePatientChatId(
+  row: Record<string, unknown>,
+  supabase?: SupabaseClient,
+): Promise<string> {
+  const direct = String(row.telegram_chat_id || '').trim();
+  if (direct) return direct;
+  const username = normalizeTelegramUsername(String(row.telegram_username || ''));
+  if (!username || !supabase) return '';
+  return findKnownTelegramChatId(supabase, username);
+}
+
 export function serializeAppointment(
   row: Record<string, unknown>,
   manageToken?: string,
@@ -266,28 +373,97 @@ export function serializeAppointment(
     doctor_name_en: doctorInfo?.full_name_en || null,
     doctor_name_am: doctorInfo?.full_name_am || null,
     doctor_name_om: doctorInfo?.full_name_om || null,
+    telegram_linked: Boolean(String(row.telegram_chat_id || '').trim()),
     notes: row.notes || '',
     created_at: row.created_at,
     ...(manageToken ? {manage_token: manageToken} : {}),
   };
 }
 
+function formatDateWithEth(dateIso: string, lang: string): string {
+  if (!isValidIsoDate(dateIso)) return dateIso;
+  const eth = gregorianIsoToEthiopian(dateIso);
+  return `${dateIso} (${lang === 'am' ? eth.display_am : eth.display_en})`;
+}
+
+export async function sendTelegramBotMessage(
+  chatId: string | number,
+  text: string,
+  options?: {
+    miniAppButtonLabel?: string;
+    parseMode?: 'Markdown' | 'HTML';
+  },
+): Promise<boolean> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const cleanChatId = String(chatId || '').trim();
+  if (!botToken || !cleanChatId) return false;
+
+  const payload: Record<string, unknown> = {
+    chat_id: cleanChatId,
+    text,
+    parse_mode: options?.parseMode || 'Markdown',
+  };
+
+  if (options?.miniAppButtonLabel) {
+    payload.reply_markup = {
+      inline_keyboard: [
+        [
+          {
+            text: options.miniAppButtonLabel,
+            web_app: {url: getMiniAppUrl()},
+          },
+        ],
+      ],
+    };
+  }
+
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const data = (await resp.json()) as {ok?: boolean};
+    return Boolean(data.ok);
+  } catch {
+    return false;
+  }
+}
+
+function miniAppButtonForLang(lang: string, mode: 'manage' | 'book' = 'manage'): string {
+  if (mode === 'book') {
+    if (lang === 'am') return '📅 አዲስ ቀጠሮ ይያዙ';
+    if (lang === 'om') return '📅 Beellama Haaraa Qabadhaa';
+    return '📅 Book Another Visit';
+  }
+  if (lang === 'am') return '📱 ቀጠሮን በMini App ይመልከቱ';
+  if (lang === 'om') return '📱 Mini App Keessatti Ilaalaa';
+  return '📱 Open in Mini App';
+}
+
+function formatStaffTelegramTag(row: Record<string, unknown>): string {
+  const uname = normalizeTelegramUsername(String(row.telegram_username || ''));
+  return uname ? ` · @${uname}` : '';
+}
+
 export async function notifyTelegramBooking(
   row: Record<string, unknown>,
   doctorInfo?: Partial<DoctorDisplayInfo> | null,
-): Promise<void> {
+): Promise<boolean> {
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-  if (!botToken) return;
+  if (!botToken) return false;
 
   const staffChatId = (process.env.TELEGRAM_STAFF_CHAT_ID || '').trim();
   const patientChatId = String(row.telegram_chat_id || '').trim();
   const lang = String(row.preferred_language || 'en');
   const startTime = String(row.start_time || '').slice(0, 5);
+  const dateDisplay = formatDateWithEth(String(row.appointment_date || ''), lang);
   const doctorDisplay =
     pickLocalizedDoctorName(doctorInfo, lang) ||
     doctorInfo?.full_name_en ||
     (row.doctor_slug ? String(row.doctor_slug) : '');
 
+  let patientNotified = false;
   const tasks: Promise<unknown>[] = [];
 
   if (patientChatId) {
@@ -296,16 +472,16 @@ export async function notifyTelegramBooking(
     const doctorLineEn = doctorDisplay ? `\n👨‍⚕️ Doctor: ${doctorDisplay}` : '';
     const msg =
       lang === 'am'
-        ? `✅ *ቀጠሮዎ ተረጋግጧል*\nመለያ: \`${row.reference_code}\`${doctorLineAm}\n📅 ቀን: ${row.appointment_date} · ${startTime}\n📍 ቡልጋሪያ አካባቢ፣ ከቅዱስ ሚካኤል ቤተክርስቲያን ጎን`
+        ? `✅ *ቀጠሮዎ ተረጋግጧል*\nመለያ: \`${row.reference_code}\`${doctorLineAm}\n📅 ቀን: ${dateDisplay} · ${startTime}\n📍 ቡልጋሪያ አካባቢ፣ ከቅዱስ ሚካኤል ቤተክርስቲያን ጎን`
         : lang === 'om'
-          ? `✅ *Beellamni Keessan Mirkanaa’eera*\nWabii: \`${row.reference_code}\`${doctorLineOm}\n📅 Guyyaa: ${row.appointment_date} · ${startTime}\n📍 Naannoo Bulgaariyaa, cinaa Bataskaana Qiddus Mikaa’el`
-          : `✅ *Appointment Confirmed*\nRef: \`${row.reference_code}\`${doctorLineEn}\n📅 Date: ${row.appointment_date} · ${startTime}\n📍 Bulgaria area, next to St. Michael Church`;
+          ? `✅ *Beellamni Keessan Mirkanaa’eera*\nWabii: \`${row.reference_code}\`${doctorLineOm}\n📅 Guyyaa: ${dateDisplay} · ${startTime}\n📍 Naannoo Bulgaariyaa, cinaa Bataskaana Qiddus Mikaa’el`
+          : `✅ *Appointment Confirmed*\nRef: \`${row.reference_code}\`${doctorLineEn}\n📅 Date: ${dateDisplay} · ${startTime}\n📍 Bulgaria area, next to St. Michael Church`;
     tasks.push(
-      fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({chat_id: patientChatId, text: msg, parse_mode: 'Markdown'}),
-      }).catch(() => null),
+      sendTelegramBotMessage(patientChatId, msg, {
+        miniAppButtonLabel: miniAppButtonForLang(lang, 'manage'),
+      }).then((ok) => {
+        patientNotified = ok;
+      }),
     );
   }
 
@@ -316,21 +492,75 @@ export async function notifyTelegramBooking(
         ? `\nDoctor: ${row.doctor_slug}`
         : '';
     const alert =
-      `📅 *Confirmed Online Booking*\n` +
+      `📅 *Confirmed Online Booking* (${row.source || 'website'})\n` +
       `Ref: \`${row.reference_code}\`\n` +
-      `Patient: ${row.patient_name} (${row.patient_phone})\n` +
+      `Patient: ${row.patient_name} (${row.patient_phone}${formatStaffTelegramTag(row)})\n` +
       `Type: ${row.booking_type} · ${row.appointment_date} at ${startTime}` +
       staffDoctorLine;
-    tasks.push(
-      fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({chat_id: staffChatId, text: alert, parse_mode: 'Markdown'}),
-      }).catch(() => null),
-    );
+    tasks.push(sendTelegramBotMessage(staffChatId, alert));
   }
 
   await Promise.allSettled(tasks);
+  return patientNotified;
+}
+
+export async function notifyTelegramReschedule(
+  row: Record<string, unknown>,
+  doctorInfo?: Partial<DoctorDisplayInfo> | null,
+  actor: 'patient' | 'staff' = 'patient',
+): Promise<boolean> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!botToken) return false;
+
+  const staffChatId = (process.env.TELEGRAM_STAFF_CHAT_ID || '').trim();
+  const patientChatId = String(row.telegram_chat_id || '').trim();
+  const lang = String(row.preferred_language || 'en');
+  const startTime = String(row.start_time || '').slice(0, 5);
+  const dateDisplay = formatDateWithEth(String(row.appointment_date || ''), lang);
+  const doctorDisplay =
+    pickLocalizedDoctorName(doctorInfo, lang) ||
+    doctorInfo?.full_name_en ||
+    (row.doctor_slug ? String(row.doctor_slug) : '');
+
+  let patientNotified = false;
+  const tasks: Promise<unknown>[] = [];
+
+  if (patientChatId) {
+    const doctorLineAm = doctorDisplay ? `\n👨‍⚕️ ሀኪም: ${doctorDisplay}` : '';
+    const doctorLineOm = doctorDisplay ? `\n👨‍⚕️ Hakiima: ${doctorDisplay}` : '';
+    const doctorLineEn = doctorDisplay ? `\n👨‍⚕️ Doctor: ${doctorDisplay}` : '';
+    const msg =
+      lang === 'am'
+        ? `🔄 *ቀጠሮዎ ተቀይሯል*\nመለያ: \`${row.reference_code}\`${doctorLineAm}\n📅 አዲስ ቀን: ${dateDisplay} · ${startTime}\n📍 ቡልጋሪያ አካባቢ፣ ከቅዱስ ሚካኤል ቤተክርስቲያን ጎን`
+        : lang === 'om'
+          ? `🔄 *Beellamni Keessan Jijjiirameera*\nWabii: \`${row.reference_code}\`${doctorLineOm}\n📅 Guyyaa Haaraa: ${dateDisplay} · ${startTime}\n📍 Naannoo Bulgaariyaa, cinaa Bataskaana Qiddus Mikaa’el`
+          : `🔄 *Appointment Rescheduled*\nRef: \`${row.reference_code}\`${doctorLineEn}\n📅 New Date: ${dateDisplay} · ${startTime}\n📍 Bulgaria area, next to St. Michael Church`;
+    tasks.push(
+      sendTelegramBotMessage(patientChatId, msg, {
+        miniAppButtonLabel: miniAppButtonForLang(lang, 'manage'),
+      }).then((ok) => {
+        patientNotified = ok;
+      }),
+    );
+  }
+
+  if (staffChatId) {
+    const staffDoctorLine = doctorInfo?.full_name_en
+      ? `\nDoctor: ${doctorInfo.full_name_en}`
+      : row.doctor_slug
+        ? `\nDoctor: ${row.doctor_slug}`
+        : '';
+    const alert =
+      `🔄 *Appointment Rescheduled* (by ${actor})\n` +
+      `Ref: \`${row.reference_code}\`\n` +
+      `Patient: ${row.patient_name} (${row.patient_phone}${formatStaffTelegramTag(row)})\n` +
+      `New Slot: ${row.appointment_date} at ${startTime}` +
+      staffDoctorLine;
+    tasks.push(sendTelegramBotMessage(staffChatId, alert));
+  }
+
+  await Promise.allSettled(tasks);
+  return patientNotified;
 }
 
 export async function notifyTelegramReassignment(
@@ -338,72 +568,174 @@ export async function notifyTelegramReassignment(
   doctorInfo?: Partial<DoctorDisplayInfo> | null,
 ): Promise<boolean> {
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-  const patientChatId = String(row.telegram_chat_id || '').trim();
-  if (!botToken || !patientChatId) return false;
+  if (!botToken) return false;
 
+  const staffChatId = (process.env.TELEGRAM_STAFF_CHAT_ID || '').trim();
+  const patientChatId = String(row.telegram_chat_id || '').trim();
   const lang = String(row.preferred_language || 'en');
   const startTime = String(row.start_time || '').slice(0, 5);
+  const dateDisplay = formatDateWithEth(String(row.appointment_date || ''), lang);
   const doctorDisplay =
     pickLocalizedDoctorName(doctorInfo, lang) ||
     doctorInfo?.full_name_en ||
     (row.doctor_slug ? String(row.doctor_slug) : '');
 
-  const doctorLineAm = doctorDisplay ? `\n👨‍⚕️ አዲስ ሀኪም: ${doctorDisplay}` : '';
-  const doctorLineOm = doctorDisplay ? `\n👨‍⚕️ Hakiima Haaraa: ${doctorDisplay}` : '';
-  const doctorLineEn = doctorDisplay ? `\n👨‍⚕️ Assigned Doctor: ${doctorDisplay}` : '';
+  let patientNotified = false;
+  const tasks: Promise<unknown>[] = [];
 
-  const msg =
-    lang === 'am'
-      ? `ℹ️ *የቀጠሮ ሀኪም ተዘምኗል*\nመለያ: \`${row.reference_code}\`${doctorLineAm}\n📅 ቀን: ${row.appointment_date} · ${startTime}\n📍 ቡልጋሪያ አካባቢ፣ ከቅዱስ ሚካኤል ቤተክርስቲያን ጎን`
-      : lang === 'om'
-        ? `ℹ️ *Hakiimni Beellamaa Haaromfameera*\nWabii: \`${row.reference_code}\`${doctorLineOm}\n📅 Guyyaa: ${row.appointment_date} · ${startTime}\n📍 Naannoo Bulgaariyaa, cinaa Bataskaana Qiddus Mikaa’el`
-        : `ℹ️ *Doctor Assignment Updated*\nRef: \`${row.reference_code}\`${doctorLineEn}\n📅 Date: ${row.appointment_date} · ${startTime}\n📍 Bulgaria area, next to St. Michael Church`;
+  if (patientChatId) {
+    const doctorLineAm = doctorDisplay ? `\n👨‍⚕️ አዲስ ሀኪም: ${doctorDisplay}` : '';
+    const doctorLineOm = doctorDisplay ? `\n👨‍⚕️ Hakiima Haaraa: ${doctorDisplay}` : '';
+    const doctorLineEn = doctorDisplay ? `\n👨‍⚕️ Assigned Doctor: ${doctorDisplay}` : '';
 
-  try {
-    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({chat_id: patientChatId, text: msg, parse_mode: 'Markdown'}),
-    });
-    const data = (await resp.json()) as {ok?: boolean};
-    return Boolean(data.ok);
-  } catch {
-    return false;
+    const msg =
+      lang === 'am'
+        ? `ℹ️ *የቀጠሮ ሀኪም ተዘምኗል*\nመለያ: \`${row.reference_code}\`${doctorLineAm}\n📅 ቀን: ${dateDisplay} · ${startTime}\n📍 ቡልጋሪያ አካባቢ፣ ከቅዱስ ሚካኤል ቤተክርስቲያን ጎን`
+        : lang === 'om'
+          ? `ℹ️ *Hakiimni Beellamaa Haaromfameera*\nWabii: \`${row.reference_code}\`${doctorLineOm}\n📅 Guyyaa: ${dateDisplay} · ${startTime}\n📍 Naannoo Bulgaariyaa, cinaa Bataskaana Qiddus Mikaa’el`
+          : `ℹ️ *Doctor Assignment Updated*\nRef: \`${row.reference_code}\`${doctorLineEn}\n📅 Date: ${dateDisplay} · ${startTime}\n📍 Bulgaria area, next to St. Michael Church`;
+
+    tasks.push(
+      sendTelegramBotMessage(patientChatId, msg, {
+        miniAppButtonLabel: miniAppButtonForLang(lang, 'manage'),
+      }).then((ok) => {
+        patientNotified = ok;
+      }),
+    );
   }
+
+  if (staffChatId) {
+    const alert =
+      `🩺 *Doctor Reassigned*\n` +
+      `Ref: \`${row.reference_code}\`\n` +
+      `Patient: ${row.patient_name} (${row.patient_phone}${formatStaffTelegramTag(row)})\n` +
+      `Doctor: ${doctorInfo?.full_name_en || row.doctor_slug || 'Updated'}\n` +
+      `Slot: ${row.appointment_date} at ${startTime}`;
+    tasks.push(sendTelegramBotMessage(staffChatId, alert));
+  }
+
+  await Promise.allSettled(tasks);
+  return patientNotified;
 }
 
 export async function notifyTelegramCancellation(
   row: Record<string, unknown>,
   reason?: string,
+  options?: {actor?: 'patient' | 'staff'; notifyStaff?: boolean},
 ): Promise<boolean> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!botToken) return false;
+
+  const staffChatId = (process.env.TELEGRAM_STAFF_CHAT_ID || '').trim();
+  const patientChatId = String(row.telegram_chat_id || '').trim();
+  const lang = String(row.preferred_language || 'en');
+  const startTime = String(row.start_time || '').slice(0, 5);
+  const dateDisplay = formatDateWithEth(String(row.appointment_date || ''), lang);
+  const cleanReason = (reason || '').trim();
+  const reasonLineEn = cleanReason ? `\nReason: ${cleanReason}` : '';
+  const reasonLineAm = cleanReason ? `\nምክንያት: ${cleanReason}` : '';
+  const reasonLineOm = cleanReason ? `\nSababa: ${cleanReason}` : '';
+
+  let patientNotified = false;
+  const tasks: Promise<unknown>[] = [];
+
+  if (patientChatId) {
+    const msg =
+      lang === 'am'
+        ? `❌ *ቀጠሮዎ ተሰርዟል*\nመለያ: \`${row.reference_code}\`\n📅 ቀን: ${dateDisplay} · ${startTime}${reasonLineAm}\nአዲስ ቀጠሮ ለመያዝ /book ይጠቀሙ ወይም +251 91 127 7655 ይደውሉ።`
+        : lang === 'om'
+          ? `❌ *Beellamni Keessan Haqameera*\nWabii: \`${row.reference_code}\`\n📅 Guyyaa: ${dateDisplay} · ${startTime}${reasonLineOm}\nBeellama haaraa qabachuuf /book fayyadamaa ykn +251 91 127 7655 irratti bilbilaa.`
+          : `❌ *Appointment Cancelled*\nRef: \`${row.reference_code}\`\n📅 Date: ${dateDisplay} · ${startTime}${reasonLineEn}\nPlease book another time via /book or call reception at +251 91 127 7655.`;
+
+    tasks.push(
+      sendTelegramBotMessage(patientChatId, msg, {
+        miniAppButtonLabel: miniAppButtonForLang(lang, 'book'),
+      }).then((ok) => {
+        patientNotified = ok;
+      }),
+    );
+  }
+
+  const shouldNotifyStaff = options?.notifyStaff !== false;
+  if (staffChatId && shouldNotifyStaff) {
+    const actor = options?.actor || 'staff';
+    const alert =
+      `❌ *Appointment Cancelled* (by ${actor})\n` +
+      `Ref: \`${row.reference_code}\`\n` +
+      `Patient: ${row.patient_name} (${row.patient_phone}${formatStaffTelegramTag(row)})\n` +
+      `Slot: ${row.appointment_date} at ${startTime}` +
+      (cleanReason ? `\nReason: ${cleanReason}` : '');
+    tasks.push(sendTelegramBotMessage(staffChatId, alert));
+  }
+
+  await Promise.allSettled(tasks);
+  return patientNotified;
+}
+
+export async function notifyTelegramStatusChange(
+  row: Record<string, unknown>,
+  nextStatus: string,
+  doctorInfo?: Partial<DoctorDisplayInfo> | null,
+  reason?: string,
+): Promise<boolean> {
+  if (nextStatus === 'confirmed') {
+    return notifyTelegramBooking(row, doctorInfo);
+  }
+  if (nextStatus === 'cancelled') {
+    return notifyTelegramCancellation(row, reason, {actor: 'staff', notifyStaff: true});
+  }
+
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   const patientChatId = String(row.telegram_chat_id || '').trim();
   if (!botToken || !patientChatId) return false;
 
   const lang = String(row.preferred_language || 'en');
   const startTime = String(row.start_time || '').slice(0, 5);
-  const cleanReason = (reason || '').trim();
-  const reasonLineEn = cleanReason ? `\nReason: ${cleanReason}` : '';
-  const reasonLineAm = cleanReason ? `\nምክንያት: ${cleanReason}` : '';
-  const reasonLineOm = cleanReason ? `\nSababa: ${cleanReason}` : '';
+  const dateDisplay = formatDateWithEth(String(row.appointment_date || ''), lang);
+  const doctorDisplay =
+    pickLocalizedDoctorName(doctorInfo, lang) ||
+    doctorInfo?.full_name_en ||
+    (row.doctor_slug ? String(row.doctor_slug) : '');
 
-  const msg =
-    lang === 'am'
-      ? `❌ *ቀጠሮዎ ተሰርዟል*\nመለያ: \`${row.reference_code}\`\n📅 ቀን: ${row.appointment_date} · ${startTime}${reasonLineAm}\nአዲስ ቀጠሮ ለመያዝ /book ይጠቀሙ ወይም +251 91 127 7655 ይደውሉ።`
-      : lang === 'om'
-        ? `❌ *Beellamni Keessan Haqameera*\nWabii: \`${row.reference_code}\`\n📅 Guyyaa: ${row.appointment_date} · ${startTime}${reasonLineOm}\nBeellama haaraa qabachuuf /book fayyadamaa ykn +251 91 127 7655 irratti bilbilaa.`
-        : `❌ *Appointment Cancelled*\nRef: \`${row.reference_code}\`\n📅 Date: ${row.appointment_date} · ${startTime}${reasonLineEn}\nPlease book another time via /book or call reception at +251 91 127 7655.`;
+  const docEn = doctorDisplay ? `\n👨‍⚕️ Doctor: ${doctorDisplay}` : '';
+  const docAm = doctorDisplay ? `\n👨‍⚕️ ሀኪም: ${doctorDisplay}` : '';
+  const docOm = doctorDisplay ? `\n👨‍⚕️ Hakiima: ${doctorDisplay}` : '';
 
-  try {
-    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({chat_id: patientChatId, text: msg, parse_mode: 'Markdown'}),
-    });
-    const data = (await resp.json()) as {ok?: boolean};
-    return Boolean(data.ok);
-  } catch {
-    return false;
+  if (nextStatus === 'checked_in') {
+    const msg =
+      lang === 'am'
+        ? `🏥 *ክሊኒክ ደርሰዋል (Checked In)*\nመለያ: \`${row.reference_code}\`${docAm}\n📅 ቀን: ${dateDisplay} · ${startTime}\nእንኳን በደህና መጡ — ሀኪሙ በቅርቡ ይጠሩዎታል።`
+        : lang === 'om'
+          ? `🏥 *Galmeeffamtanii Jirtu (Checked In)*\nWabii: \`${row.reference_code}\`${docOm}\n📅 Guyyaa: ${dateDisplay} · ${startTime}\nBaga nagaan dhuftan — yeroo dhiyootti isin waamu.`
+          : `🏥 *Checked In at Clinic*\nRef: \`${row.reference_code}\`${docEn}\n📅 Date: ${dateDisplay} · ${startTime}\nWelcome to Cosmopolitan Clinic — reception has checked you in.`;
+    return sendTelegramBotMessage(patientChatId, msg);
   }
+
+  if (nextStatus === 'completed') {
+    const msg =
+      lang === 'am'
+        ? `🙏 *ስለ ጉብኝትዎ እናመሰግናለን*\nመለያ: \`${row.reference_code}\`${docAm}\nየክትትል ቀጠሮ ለመያዝ /book ይጠቀሙ ወይም ${getTelegramBotHandle()} ይጠቀሙ።`
+        : lang === 'om'
+          ? `🙏 *Daawwannaa Keessaniif Galatoomaa*\nWabii: \`${row.reference_code}\`${docOm}\nBeellama itti aanu qabachuuf /book fayyadamaa.`
+          : `🙏 *Visit Completed — Thank You*\nRef: \`${row.reference_code}\`${docEn}\nNeed a follow-up visit? Tap below or message ${getTelegramBotHandle()}.`;
+    return sendTelegramBotMessage(patientChatId, msg, {
+      miniAppButtonLabel: miniAppButtonForLang(lang, 'book'),
+    });
+  }
+
+  if (nextStatus === 'no_show') {
+    const msg =
+      lang === 'am'
+        ? `⏰ *ቀጠሮዎ አልተገኙም (Missed Visit)*\nመለያ: \`${row.reference_code}\`\n📅 ቀን: ${dateDisplay} · ${startTime}\nአዲስ ቀጠሮ ለመያዝ ከታች ይጫኑ ወይም +251 91 127 7655 ይደውሉ።`
+        : lang === 'om'
+          ? `⏰ *Beellama Irra Dabartan*\nWabii: \`${row.reference_code}\`\n📅 Guyyaa: ${dateDisplay} · ${startTime}\nBeellama haaraa qabachuuf armaan gadi tuqaa ykn +251 91 127 7655 irratti bilbilaa.`
+          : `⏰ *Missed Appointment Notice*\nRef: \`${row.reference_code}\`\n📅 Scheduled: ${dateDisplay} · ${startTime}\nWould you like to rebook? Tap below or call reception at +251 91 127 7655.`;
+    return sendTelegramBotMessage(patientChatId, msg, {
+      miniAppButtonLabel: miniAppButtonForLang(lang, 'book'),
+    });
+  }
+
+  return false;
 }
+
 
