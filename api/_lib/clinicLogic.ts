@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type {SupabaseClient} from '@supabase/supabase-js';
 
-const ETHIOPIAN_EPOCH = 1724220;
+const ETHIOPIAN_EPOCH = 1724221; // JDN of Meskerem 1, 1 E.C.
 const ETHIOPIAN_MONTHS_EN = [
   'Meskerem',
   'Tikimt',
@@ -57,14 +57,11 @@ export function gregorianIsoToEthiopian(dateIso: string): EthiopianDateInfo {
     Math.floor(yAdj / 400) -
     32045;
 
-  const r = (jdn - ETHIOPIAN_EPOCH) % 1461;
-  const n = (r % 365) + 365 * Math.floor(r / 1460);
-  const etYear =
-    4 * Math.floor((jdn - ETHIOPIAN_EPOCH) / 1461) +
-    Math.floor(r / 365) -
-    Math.floor(r / 1460);
-  const etMonth = Math.floor(n / 30) + 1;
-  const etDay = (n % 30) + 1;
+  const etYear = Math.floor((4 * (jdn - ETHIOPIAN_EPOCH) + 1463) / 1461);
+  const yearStartJdn = ETHIOPIAN_EPOCH + 365 * (etYear - 1) + Math.floor(etYear / 4);
+  const dayOfYear = jdn - yearStartJdn;
+  const etMonth = Math.floor(dayOfYear / 30) + 1;
+  const etDay = (dayOfYear % 30) + 1;
   const idx = Math.max(0, Math.min(etMonth - 1, ETHIOPIAN_MONTHS_EN.length - 1));
 
   return {
