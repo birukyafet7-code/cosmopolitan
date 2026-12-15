@@ -13,9 +13,11 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Settings,
   Stethoscope,
   Sun,
   Trash2,
+  UserCheck,
   X,
 } from 'lucide-react';
 import {type FormEvent, useCallback, useEffect, useMemo, useState} from 'react';
@@ -34,11 +36,20 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import {reassignAppointmentStaffApi} from '../api/clinicApi';
 import {ClinicLogo} from '../components/ClinicLogo';
+import {SPECIALIST_CLINICS} from '../config/clinic';
 import {isSupabaseClientConfigured, supabase} from '../lib/supabase';
 
 type AdminTab = 'overview' | 'appointments' | 'catalog' | 'schedule';
-type AppointmentStatus = 'pending' | 'confirmed' | 'completed' | 'cancelled' | 'no_show';
+type AppointmentStatus =
+  | 'pending'
+  | 'confirmed'
+  | 'checked_in'
+  | 'completed'
+  | 'cancelled'
+  | 'no_show';
+type AssignmentStrategy = 'least_busy' | 'round_robin' | 'earliest_free';
 
 interface StaffRow {
   user_id: string;
@@ -81,11 +92,21 @@ interface ServiceRow {
 interface DoctorRow {
   slug: string;
   full_name_en: string;
+  full_name_am: string;
+  full_name_om: string;
   role_en: string;
+  role_am: string;
+  role_om: string;
   specialty_slug: string | null;
   languages_en: string;
   is_placeholder: boolean;
+  display_order: number;
   is_active: boolean;
+}
+
+interface DoctorServiceRow {
+  doctor_slug: string;
+  service_slug: string;
 }
 
 interface AvailabilityRuleRow {
@@ -95,8 +116,26 @@ interface AvailabilityRuleRow {
   start_time: string;
   end_time: string;
   slot_minutes: number;
-  max_concurrent: number;
   is_active: boolean;
+}
+
+interface DoctorBreakRow {
+  id: number;
+  doctor_slug: string | null;
+  weekday: number;
+  start_time: string;
+  end_time: string;
+  label: string;
+  is_active: boolean;
+}
+
+interface DoctorTimeOffRow {
+  id: number;
+  doctor_slug: string;
+  off_date: string;
+  start_time: string | null;
+  end_time: string | null;
+  reason: string;
 }
 
 interface ClosedDateRow {
@@ -105,10 +144,19 @@ interface ClosedDateRow {
   is_closed: boolean;
 }
 
+interface ClinicSettingsState {
+  assignment_strategy: AssignmentStrategy;
+  min_notice_minutes: number;
+  cancel_cutoff_minutes: number;
+}
+
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const ACTIVE_BOOKING_STATUSES: AppointmentStatus[] = ['pending', 'confirmed', 'checked_in'];
+
 const STATUS_COLORS: Record<AppointmentStatus, string> = {
   pending: '#D97706',
   confirmed: '#1172B0',
+  checked_in: '#0D9488',
   completed: '#15803D',
   cancelled: '#DC2626',
   no_show: '#64748B',
@@ -118,6 +166,28 @@ function sanitizeCsvCell(val: unknown): string {
   const str = String(val ?? '');
   const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
   return `"${safe.replace(/"/g, '""')}"`;
+}
+
+function addisTodayIso(): string {
+  return new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function timeToMinutes(t: string): number {
+  const [h, m] = String(t || '00:00')
+    .slice(0, 5)
+    .split(':')
+    .map((n) => parseInt(n, 10));
+  return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
+}
+
+function slugifyDoctorName(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  const suffix = Math.random().toString(36).slice(2, 6);
+  return `doc-${base || 'physician'}-${suffix}`;
 }
 
 export function AdminPage() {
@@ -138,22 +208,66 @@ export function AdminPage() {
   const [tab, setTab] = useState<AdminTab>('overview');
   const [dataLoading, setDataLoading] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [errorBanner, setErrorBanner] = useState('');
 
   const [appointments, setAppointments] = useState<AppointmentRow[]>([]);
   const [services, setServices] = useState<ServiceRow[]>([]);
   const [doctors, setDoctors] = useState<DoctorRow[]>([]);
+  const [doctorServices, setDoctorServices] = useState<DoctorServiceRow[]>([]);
   const [rules, setRules] = useState<AvailabilityRuleRow[]>([]);
+  const [breaks, setBreaks] = useState<DoctorBreakRow[]>([]);
+  const [timeOffList, setTimeOffList] = useState<DoctorTimeOffRow[]>([]);
   const [closedDates, setClosedDates] = useState<ClosedDateRow[]>([]);
+  const [settings, setSettings] = useState<ClinicSettingsState>({
+    assignment_strategy: 'least_busy',
+    min_notice_minutes: 120,
+    cancel_cutoff_minutes: 120,
+  });
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [dateFilter, setDateFilter] = useState<string>('');
 
-  const [newClosedDate, setNewClosedDate] = useState('');
-  const [newClosedReason, setNewClosedReason] = useState('Public Holiday / Closed');
+  // Doctor add & edit state
+  const [showAddDoctor, setShowAddDoctor] = useState(false);
+  const [newDocNameEn, setNewDocNameEn] = useState('');
+  const [newDocNameAm, setNewDocNameAm] = useState('');
+  const [newDocRoleEn, setNewDocRoleEn] = useState('Internal Medicine Specialist');
+  const [newDocSpecialty, setNewDocSpecialty] = useState('');
+  const [newDocLangs, setNewDocLangs] = useState('Amharic · English');
+  const [newDocServices, setNewDocServices] = useState<string[]>(['internal-medicine']);
+
   const [editingDoctorSlug, setEditingDoctorSlug] = useState<string | null>(null);
   const [editingDoctorName, setEditingDoctorName] = useState('');
+  const [editingDoctorRole, setEditingDoctorRole] = useState('');
+  const [editingDoctorSpecialty, setEditingDoctorSpecialty] = useState('');
   const [editingDoctorLangs, setEditingDoctorLangs] = useState('');
+
+  // Schedule, Breaks, Time Off, Closed Dates & Settings state
+  const [scheduleScopeDoctor, setScheduleScopeDoctor] = useState<string>('global');
+  const [newRuleWeekday, setNewRuleWeekday] = useState<number>(0);
+  const [newRuleStart, setNewRuleStart] = useState('09:00');
+  const [newRuleEnd, setNewRuleEnd] = useState('16:30');
+  const [newRuleSlotMins, setNewRuleSlotMins] = useState<number>(30);
+
+  const [newBreakDoctor, setNewBreakDoctor] = useState<string>('global');
+  const [newBreakWeekday, setNewBreakWeekday] = useState<number>(0);
+  const [newBreakStart, setNewBreakStart] = useState('12:30');
+  const [newBreakEnd, setNewBreakEnd] = useState('13:30');
+  const [newBreakLabel, setNewBreakLabel] = useState('Lunch Break');
+
+  const [newOffDoctor, setNewOffDoctor] = useState<string>('');
+  const [newOffDate, setNewOffDate] = useState<string>('');
+  const [newOffFullDay, setNewOffFullDay] = useState(true);
+  const [newOffStart, setNewOffStart] = useState('09:00');
+  const [newOffEnd, setNewOffEnd] = useState('13:00');
+  const [newOffReason, setNewOffReason] = useState('Doctor Leave / Time Off');
+  const [affectedAppts, setAffectedAppts] = useState<AppointmentRow[]>([]);
+  const [reassigningId, setReassigningId] = useState<string | null>(null);
+
+  const [newClosedDate, setNewClosedDate] = useState('');
+  const [newClosedReason, setNewClosedReason] = useState('Public Holiday / Closed');
+  const [savingSettings, setSavingSettings] = useState(false);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -169,9 +283,19 @@ export function AdminPage() {
 
   const loadAllData = useCallback(async () => {
     setDataLoading(true);
-    setFeedback('');
+    setErrorBanner('');
     try {
-      const [apptRes, svcRes, docRes, ruleRes, closedRes] = await Promise.all([
+      const [
+        apptRes,
+        svcRes,
+        docRes,
+        docSvcRes,
+        ruleRes,
+        breakRes,
+        offRes,
+        closedRes,
+        settingsRes,
+      ] = await Promise.all([
         supabase
           .from('clinic_appointments')
           .select('*')
@@ -180,21 +304,50 @@ export function AdminPage() {
           .limit(300),
         supabase.from('clinic_services').select('*').order('display_order', {ascending: true}),
         supabase.from('clinic_doctors').select('*').order('display_order', {ascending: true}),
+        supabase.from('clinic_doctor_services').select('doctor_slug, service_slug'),
         supabase
           .from('clinic_availability_rules')
+          .select('id, doctor_slug, weekday, start_time, end_time, slot_minutes, is_active')
+          .order('weekday', {ascending: true}),
+        supabase
+          .from('clinic_doctor_breaks')
           .select('*')
           .order('weekday', {ascending: true}),
+        supabase
+          .from('clinic_doctor_time_off')
+          .select('*')
+          .order('off_date', {ascending: true}),
         supabase.from('clinic_closed_dates').select('*').order('date', {ascending: true}),
+        supabase
+          .from('clinic_settings')
+          .select('assignment_strategy, min_notice_minutes, cancel_cutoff_minutes')
+          .eq('id', 1)
+          .maybeSingle(),
       ]);
 
       if (apptRes.error) throw apptRes.error;
+      const loadedDoctors = (docRes.data || []) as DoctorRow[];
       setAppointments((apptRes.data || []) as AppointmentRow[]);
       setServices((svcRes.data || []) as ServiceRow[]);
-      setDoctors((docRes.data || []) as DoctorRow[]);
+      setDoctors(loadedDoctors);
+      setDoctorServices((docSvcRes.data || []) as DoctorServiceRow[]);
       setRules((ruleRes.data || []) as AvailabilityRuleRow[]);
+      setBreaks((breakRes.data || []) as DoctorBreakRow[]);
+      setTimeOffList((offRes.data || []) as DoctorTimeOffRow[]);
       setClosedDates((closedRes.data || []) as ClosedDateRow[]);
+      if (settingsRes.data) {
+        setSettings({
+          assignment_strategy: (settingsRes.data.assignment_strategy ||
+            'least_busy') as AssignmentStrategy,
+          min_notice_minutes: Number(settingsRes.data.min_notice_minutes ?? 120),
+          cancel_cutoff_minutes: Number(settingsRes.data.cancel_cutoff_minutes ?? 120),
+        });
+      }
+      if (loadedDoctors.length > 0) {
+        setNewOffDoctor((prev) => prev || loadedDoctors[0].slug);
+      }
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Unable to load clinic records.');
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to load clinic records.');
     } finally {
       setDataLoading(false);
     }
@@ -210,16 +363,13 @@ export function AdminPage() {
 
     supabase.auth.getSession().then(({data, error}) => {
       if (!mounted) return;
-      if (error) {
-        setAuthError(error.message);
-      }
+      if (error) setAuthError(error.message);
       setUser(data.session?.user ?? null);
       setAuthLoading(false);
     });
 
     const {data: listener} = supabase.auth.onAuthStateChange((event, session) => {
       if (!mounted) return;
-      // Keep callback purely synchronous (no Supabase queries inside onAuthStateChange)
       if (event === 'SIGNED_OUT') {
         setUser(null);
         setStaffProfile(null);
@@ -283,6 +433,23 @@ export function AdminPage() {
     };
   }, [user?.id, staffRefreshTick, loadAllData]);
 
+  const doctorNameBySlug = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const d of doctors) {
+      map.set(d.slug, d.full_name_en);
+    }
+    return map;
+  }, [doctors]);
+
+  const servicesByDoctor = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const ds of doctorServices) {
+      if (!map.has(ds.doctor_slug)) map.set(ds.doctor_slug, new Set());
+      map.get(ds.doctor_slug)!.add(ds.service_slug);
+    }
+    return map;
+  }, [doctorServices]);
+
   const handleSignIn = async (e: FormEvent) => {
     e.preventDefault();
     setAuthError('');
@@ -315,25 +482,28 @@ export function AdminPage() {
 
   const handleStatusChange = async (id: string, nextStatus: AppointmentStatus) => {
     setFeedback('');
+    setErrorBanner('');
     const {error} = await supabase
       .from('clinic_appointments')
       .update({status: nextStatus})
       .eq('id', id);
     if (error) {
-      setFeedback(error.message);
+      setErrorBanner(error.message);
       return;
     }
     setAppointments((prev) => prev.map((a) => (a.id === id ? {...a, status: nextStatus} : a)));
-    setFeedback(`Updated status to ${nextStatus}.`);
+    setAffectedAppts((prev) => prev.filter((a) => a.id !== id));
+    setFeedback(`Updated status to ${nextStatus.replace('_', ' ')}.`);
   };
 
   const handleToggleService = async (svc: ServiceRow) => {
+    setErrorBanner('');
     const {error} = await supabase
       .from('clinic_services')
       .update({is_active: !svc.is_active})
       .eq('slug', svc.slug);
     if (error) {
-      setFeedback(error.message);
+      setErrorBanner(error.message);
       return;
     }
     setServices((prev) =>
@@ -341,17 +511,84 @@ export function AdminPage() {
     );
   };
 
+  const handleCreateDoctor = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorBanner('');
+    setFeedback('');
+    const nameEn = newDocNameEn.trim();
+    if (nameEn.length < 2) {
+      setErrorBanner('Enter the doctor full name.');
+      return;
+    }
+
+    const slug = slugifyDoctorName(nameEn);
+    const nextOrder =
+      doctors.reduce((max, d) => Math.max(max, Number(d.display_order) || 0), 0) + 1;
+
+    const {data: insertedDoc, error} = await supabase
+      .from('clinic_doctors')
+      .insert({
+        slug,
+        full_name_en: nameEn,
+        full_name_am: newDocNameAm.trim() || nameEn,
+        full_name_om: nameEn,
+        role_en: newDocRoleEn.trim() || 'Internal Medicine Specialist',
+        role_am: newDocRoleEn.trim() || 'የውስጥ ደዌ ስፔሻሊስት',
+        role_om: newDocRoleEn.trim() || 'Ispeeshaalistii Yaala Keessoo',
+        specialty_slug: newDocSpecialty || null,
+        languages_en: newDocLangs.trim() || 'Amharic · English',
+        is_placeholder: false,
+        display_order: nextOrder,
+        is_active: true,
+      })
+      .select('*')
+      .single();
+
+    if (error) {
+      setErrorBanner(error.message);
+      return;
+    }
+
+    if (newDocServices.length > 0) {
+      const {error: dsErr} = await supabase.from('clinic_doctor_services').insert(
+        newDocServices.map((svcSlug) => ({
+          doctor_slug: slug,
+          service_slug: svcSlug,
+        })),
+      );
+      if (dsErr) {
+        setErrorBanner(dsErr.message);
+      } else {
+        setDoctorServices((prev) => [
+          ...prev,
+          ...newDocServices.map((service_slug) => ({doctor_slug: slug, service_slug})),
+        ]);
+      }
+    }
+
+    setDoctors((prev) => [...prev, insertedDoc as DoctorRow]);
+    setNewDocNameEn('');
+    setNewDocNameAm('');
+    setNewDocSpecialty('');
+    setShowAddDoctor(false);
+    setFeedback(`Added ${nameEn} to the clinic directory.`);
+  };
+
   const handleSaveDoctor = async (slug: string) => {
+    setErrorBanner('');
+    setFeedback('');
     const {error} = await supabase
       .from('clinic_doctors')
       .update({
         full_name_en: editingDoctorName.trim(),
+        role_en: editingDoctorRole.trim(),
+        specialty_slug: editingDoctorSpecialty || null,
         languages_en: editingDoctorLangs.trim(),
         is_placeholder: editingDoctorName.includes('[CONFIRM]'),
       })
       .eq('slug', slug);
     if (error) {
-      setFeedback(error.message);
+      setErrorBanner(error.message);
       return;
     }
     setDoctors((prev) =>
@@ -360,6 +597,8 @@ export function AdminPage() {
           ? {
               ...d,
               full_name_en: editingDoctorName.trim(),
+              role_en: editingDoctorRole.trim(),
+              specialty_slug: editingDoctorSpecialty || null,
               languages_en: editingDoctorLangs.trim(),
               is_placeholder: editingDoctorName.includes('[CONFIRM]'),
             }
@@ -368,6 +607,306 @@ export function AdminPage() {
     );
     setEditingDoctorSlug(null);
     setFeedback('Physician profile saved.');
+  };
+
+  const handleToggleDoctorActive = async (doc: DoctorRow) => {
+    setErrorBanner('');
+    setFeedback('');
+    const nextActive = !doc.is_active;
+
+    if (!nextActive) {
+      const todayIso = addisTodayIso();
+      const {data: upcoming, error: checkErr} = await supabase
+        .from('clinic_appointments')
+        .select('reference_code, appointment_date, start_time')
+        .eq('doctor_slug', doc.slug)
+        .gte('appointment_date', todayIso)
+        .in('status', ACTIVE_BOOKING_STATUSES);
+
+      if (checkErr) {
+        setErrorBanner(checkErr.message);
+        return;
+      }
+
+      if (upcoming && upcoming.length > 0) {
+        const preview = upcoming
+          .slice(0, 3)
+          .map((u) => `${u.reference_code} (${u.appointment_date} ${String(u.start_time).slice(0, 5)})`)
+          .join(', ');
+        setErrorBanner(
+          `Cannot deactivate ${doc.full_name_en}: they have ${upcoming.length} upcoming active appointment(s) [${preview}]. Reassign or cancel them first.`,
+        );
+        return;
+      }
+    }
+
+    const {error} = await supabase
+      .from('clinic_doctors')
+      .update({is_active: nextActive})
+      .eq('slug', doc.slug);
+    if (error) {
+      setErrorBanner(error.message);
+      return;
+    }
+    setDoctors((prev) => prev.map((d) => (d.slug === doc.slug ? {...d, is_active: nextActive} : d)));
+    setFeedback(`${doc.full_name_en} is now ${nextActive ? 'active' : 'inactive'}.`);
+  };
+
+  const handleToggleDoctorService = async (doc: DoctorRow, svcSlug: string, currentlyAssigned: boolean) => {
+    setErrorBanner('');
+    setFeedback('');
+
+    if (currentlyAssigned) {
+      const todayIso = addisTodayIso();
+      const {data: upcoming, error: checkErr} = await supabase
+        .from('clinic_appointments')
+        .select('reference_code, appointment_date, start_time')
+        .eq('doctor_slug', doc.slug)
+        .eq('service_slug', svcSlug)
+        .gte('appointment_date', todayIso)
+        .in('status', ACTIVE_BOOKING_STATUSES);
+
+      if (checkErr) {
+        setErrorBanner(checkErr.message);
+        return;
+      }
+
+      if (upcoming && upcoming.length > 0) {
+        const preview = upcoming
+          .slice(0, 3)
+          .map((u) => `${u.reference_code} (${u.appointment_date})`)
+          .join(', ');
+        setErrorBanner(
+          `Cannot remove "${svcSlug}" from ${doc.full_name_en}: ${upcoming.length} upcoming appointment(s) require this service [${preview}]. Reassign or cancel them first.`,
+        );
+        return;
+      }
+
+      const {error} = await supabase
+        .from('clinic_doctor_services')
+        .delete()
+        .eq('doctor_slug', doc.slug)
+        .eq('service_slug', svcSlug);
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      setDoctorServices((prev) =>
+        prev.filter((ds) => !(ds.doctor_slug === doc.slug && ds.service_slug === svcSlug)),
+      );
+      setFeedback(`Removed ${svcSlug} from ${doc.full_name_en}.`);
+    } else {
+      const {error} = await supabase
+        .from('clinic_doctor_services')
+        .insert({doctor_slug: doc.slug, service_slug: svcSlug});
+      if (error) {
+        setErrorBanner(error.message);
+        return;
+      }
+      setDoctorServices((prev) => [...prev, {doctor_slug: doc.slug, service_slug: svcSlug}]);
+      setFeedback(`Assigned ${svcSlug} to ${doc.full_name_en}.`);
+    }
+  };
+
+  const handleAddRule = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorBanner('');
+    setFeedback('');
+    if (newRuleEnd <= newRuleStart) {
+      setErrorBanner('End time must be after start time.');
+      return;
+    }
+
+    const docSlug = scheduleScopeDoctor === 'global' ? null : scheduleScopeDoctor;
+    const {data, error} = await supabase
+      .from('clinic_availability_rules')
+      .insert({
+        doctor_slug: docSlug,
+        weekday: newRuleWeekday,
+        start_time: `${newRuleStart}:00`,
+        end_time: `${newRuleEnd}:00`,
+        slot_minutes: Math.max(15, Number(newRuleSlotMins) || 30),
+        is_active: true,
+      })
+      .select('id, doctor_slug, weekday, start_time, end_time, slot_minutes, is_active')
+      .single();
+
+    if (error) {
+      setErrorBanner(error.message);
+      return;
+    }
+    setRules((prev) =>
+      [...prev, data as AvailabilityRuleRow].sort((a, b) => a.weekday - b.weekday),
+    );
+    setFeedback('Weekly schedule rule added.');
+  };
+
+  const handleToggleRule = async (rule: AvailabilityRuleRow) => {
+    const {error} = await supabase
+      .from('clinic_availability_rules')
+      .update({is_active: !rule.is_active})
+      .eq('id', rule.id);
+    if (error) {
+      setErrorBanner(error.message);
+      return;
+    }
+    setRules((prev) =>
+      prev.map((r) => (r.id === rule.id ? {...r, is_active: !rule.is_active} : r)),
+    );
+  };
+
+  const handleDeleteRule = async (ruleId: number) => {
+    const {error} = await supabase.from('clinic_availability_rules').delete().eq('id', ruleId);
+    if (error) {
+      setErrorBanner(error.message);
+      return;
+    }
+    setRules((prev) => prev.filter((r) => r.id !== ruleId));
+    setFeedback('Schedule rule removed.');
+  };
+
+  const handleAddBreak = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorBanner('');
+    setFeedback('');
+    if (newBreakEnd <= newBreakStart) {
+      setErrorBanner('Break end time must be after start time.');
+      return;
+    }
+    const docSlug = newBreakDoctor === 'global' ? null : newBreakDoctor;
+    const {data, error} = await supabase
+      .from('clinic_doctor_breaks')
+      .insert({
+        doctor_slug: docSlug,
+        weekday: newBreakWeekday,
+        start_time: `${newBreakStart}:00`,
+        end_time: `${newBreakEnd}:00`,
+        label: newBreakLabel.trim() || 'Break',
+        is_active: true,
+      })
+      .select('*')
+      .single();
+    if (error) {
+      setErrorBanner(error.message);
+      return;
+    }
+    setBreaks((prev) => [...prev, data as DoctorBreakRow].sort((a, b) => a.weekday - b.weekday));
+    setFeedback('Weekly break added.');
+  };
+
+  const handleDeleteBreak = async (id: number) => {
+    const {error} = await supabase.from('clinic_doctor_breaks').delete().eq('id', id);
+    if (error) {
+      setErrorBanner(error.message);
+      return;
+    }
+    setBreaks((prev) => prev.filter((b) => b.id !== id));
+  };
+
+  const handleAddTimeOff = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorBanner('');
+    setFeedback('');
+    if (!newOffDoctor || !newOffDate) return;
+    if (!newOffFullDay && newOffEnd <= newOffStart) {
+      setErrorBanner('Time-off end time must be after start time.');
+      return;
+    }
+
+    const {data: insertedOff, error} = await supabase
+      .from('clinic_doctor_time_off')
+      .insert({
+        doctor_slug: newOffDoctor,
+        off_date: newOffDate,
+        start_time: newOffFullDay ? null : `${newOffStart}:00`,
+        end_time: newOffFullDay ? null : `${newOffEnd}:00`,
+        reason: newOffReason.trim() || 'Time Off',
+      })
+      .select('*')
+      .single();
+
+    if (error) {
+      setErrorBanner(error.message);
+      return;
+    }
+
+    setTimeOffList((prev) =>
+      [...prev, insertedOff as DoctorTimeOffRow].sort((a, b) =>
+        a.off_date.localeCompare(b.off_date),
+      ),
+    );
+
+    // Detect overlapping active appointments for this doctor on off_date
+    const {data: dayAppts} = await supabase
+      .from('clinic_appointments')
+      .select('*')
+      .eq('doctor_slug', newOffDoctor)
+      .eq('appointment_date', newOffDate)
+      .in('status', ACTIVE_BOOKING_STATUSES);
+
+    const offStartMin = newOffFullDay ? 0 : timeToMinutes(newOffStart);
+    const offEndMin = newOffFullDay ? 24 * 60 : timeToMinutes(newOffEnd);
+
+    const overlapping = ((dayAppts || []) as AppointmentRow[]).filter((appt) => {
+      if (newOffFullDay) return true;
+      const aStart = timeToMinutes(appt.start_time);
+      const aEnd = Math.max(aStart + 30, timeToMinutes(appt.end_time));
+      return aStart < offEndMin && aEnd > offStartMin;
+    });
+
+    setAffectedAppts(overlapping);
+    if (overlapping.length > 0) {
+      setFeedback(
+        `Time off saved. Found ${overlapping.length} overlapping appointment(s) below ready for reassignment.`,
+      );
+    } else {
+      setFeedback('Doctor time off added with no conflicting appointments.');
+    }
+  };
+
+  const handleDeleteTimeOff = async (id: number) => {
+    const {error} = await supabase.from('clinic_doctor_time_off').delete().eq('id', id);
+    if (error) {
+      setErrorBanner(error.message);
+      return;
+    }
+    setTimeOffList((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleReassignAffected = async (appt: AppointmentRow) => {
+    setErrorBanner('');
+    setFeedback('');
+    setReassigningId(appt.id);
+    try {
+      const {data: sessionData} = await supabase.auth.getSession();
+      const accessToken = sessionData.session?.access_token;
+      if (!accessToken) {
+        throw new Error('Staff session token missing. Please sign in again.');
+      }
+
+      const result = await reassignAppointmentStaffApi(accessToken, appt.id);
+      const nextDocSlug = result.appointment.doctor_slug;
+
+      setAppointments((prev) =>
+        prev.map((a) => (a.id === appt.id ? {...a, doctor_slug: nextDocSlug} : a)),
+      );
+      setAffectedAppts((prev) => prev.filter((a) => a.id !== appt.id));
+      setFeedback(
+        `Reassigned ${appt.reference_code} to ${result.assigned_doctor_name}. ${
+          result.notified
+            ? 'Telegram confirmation sent to patient.'
+            : 'No Telegram chat linked — please notify patient by phone.'
+        }`,
+      );
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : 'No free qualified doctor available to reassign this slot.',
+      );
+    } finally {
+      setReassigningId(null);
+    }
   };
 
   const handleAddClosedDate = async (e: FormEvent) => {
@@ -383,7 +922,7 @@ export function AdminPage() {
       .select('*')
       .single();
     if (error) {
-      setFeedback(error.message);
+      setErrorBanner(error.message);
       return;
     }
     setClosedDates((prev) =>
@@ -392,30 +931,46 @@ export function AdminPage() {
       ),
     );
     setNewClosedDate('');
+    setFeedback('Closed date added.');
   };
 
   const handleDeleteClosedDate = async (date: string) => {
     const {error} = await supabase.from('clinic_closed_dates').delete().eq('date', date);
     if (error) {
-      setFeedback(error.message);
+      setErrorBanner(error.message);
       return;
     }
     setClosedDates((prev) => prev.filter((d) => d.date !== date));
   };
 
-  const handleToggleRule = async (rule: AvailabilityRuleRow) => {
-    const {error} = await supabase
-      .from('clinic_availability_rules')
-      .update({is_active: !rule.is_active})
-      .eq('id', rule.id);
-    if (error) {
-      setFeedback(error.message);
-      return;
+  const handleSaveSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    setErrorBanner('');
+    setFeedback('');
+    setSavingSettings(true);
+    try {
+      const {error} = await supabase.from('clinic_settings').upsert({
+        id: 1,
+        assignment_strategy: settings.assignment_strategy,
+        min_notice_minutes: Math.max(0, Number(settings.min_notice_minutes) || 0),
+        cancel_cutoff_minutes: Math.max(0, Number(settings.cancel_cutoff_minutes) || 0),
+        updated_at: new Date().toISOString(),
+      });
+      if (error) throw error;
+      setFeedback('Booking & assignment settings saved.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to save settings.');
+    } finally {
+      setSavingSettings(false);
     }
-    setRules((prev) =>
-      prev.map((r) => (r.id === rule.id ? {...r, is_active: !rule.is_active} : r)),
-    );
   };
+
+  const scopedRules = useMemo(() => {
+    if (scheduleScopeDoctor === 'global') {
+      return rules.filter((r) => r.doctor_slug === null);
+    }
+    return rules.filter((r) => r.doctor_slug === scheduleScopeDoctor);
+  }, [rules, scheduleScopeDoctor]);
 
   const filteredAppointments = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -423,14 +978,15 @@ export function AdminPage() {
       if (statusFilter !== 'all' && a.status !== statusFilter) return false;
       if (dateFilter && a.appointment_date !== dateFilter) return false;
       if (q) {
+        const docName = a.doctor_slug ? doctorNameBySlug.get(a.doctor_slug) || a.doctor_slug : '';
         const hay = `${a.reference_code} ${a.patient_name} ${a.patient_phone} ${
           a.service_slug || ''
-        } ${a.specialty_slug || ''}`.toLowerCase();
+        } ${a.specialty_slug || ''} ${docName}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [appointments, searchQuery, statusFilter, dateFilter]);
+  }, [appointments, searchQuery, statusFilter, dateFilter, doctorNameBySlug]);
 
   const handleExportCsv = () => {
     const headers = [
@@ -441,6 +997,7 @@ export function AdminPage() {
       'Phone',
       'Service',
       'Specialty',
+      'Doctor',
       'Status',
       'Source',
     ];
@@ -453,6 +1010,7 @@ export function AdminPage() {
         a.patient_phone,
         a.service_slug || a.booking_type,
         a.specialty_slug || '',
+        a.doctor_slug ? doctorNameBySlug.get(a.doctor_slug) || a.doctor_slug : 'Unassigned',
         a.status,
         a.source,
       ]
@@ -470,11 +1028,13 @@ export function AdminPage() {
   };
 
   const kpis = useMemo(() => {
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayIso = addisTodayIso();
     return {
       total: appointments.length,
       pending: appointments.filter((a) => a.status === 'pending').length,
-      confirmed: appointments.filter((a) => a.status === 'confirmed').length,
+      confirmed: appointments.filter(
+        (a) => a.status === 'confirmed' || a.status === 'checked_in',
+      ).length,
       today: appointments.filter((a) => a.appointment_date === todayIso).length,
     };
   }, [appointments]);
@@ -506,6 +1066,7 @@ export function AdminPage() {
     const statuses: AppointmentStatus[] = [
       'pending',
       'confirmed',
+      'checked_in',
       'completed',
       'cancelled',
       'no_show',
@@ -561,8 +1122,8 @@ export function AdminPage() {
               Cosmopolitan Reception & Admin Portal
             </h1>
             <p className="text-xs text-[#575758]">
-              Sign in with your Supabase staff account to manage clinic appointments, schedules,
-              and analytics.
+              Sign in with your Supabase staff account to manage clinic appointments, doctors,
+              schedules, and analytics.
             </p>
           </div>
 
@@ -753,7 +1314,7 @@ export function AdminPage() {
               {id: 'overview', label: 'Overview & Analytics', icon: BarChart3},
               {id: 'appointments', label: 'Appointments', icon: CalendarDays},
               {id: 'catalog', label: 'Services & Doctors', icon: Stethoscope},
-              {id: 'schedule', label: 'Hours & Closed Dates', icon: CalendarDays},
+              {id: 'schedule', label: 'Schedules, Time Off & Settings', icon: Settings},
             ] as const
           ).map((item) => {
             const Icon = item.icon;
@@ -778,8 +1339,23 @@ export function AdminPage() {
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+        {errorBanner && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 px-4 py-3 text-xs font-medium text-red-800 dark:text-red-300"
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{errorBanner}</span>
+            </div>
+            <button type="button" onClick={() => setErrorBanner('')} className="cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {feedback && (
-          <div className="flex items-center justify-between rounded-xl bg-[#EAF3FA] dark:bg-[#1A2942] border border-[#DCE7F3] dark:border-[#24344D] px-4 py-3 text-xs font-medium text-[#145596] dark:text-[#93C5FD]">
+          <div className="flex items-center justify-between gap-3 rounded-xl bg-[#EAF3FA] dark:bg-[#1A2942] border border-[#DCE7F3] dark:border-[#24344D] px-4 py-3 text-xs font-medium text-[#145596] dark:text-[#93C5FD]">
             <div className="flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>{feedback}</span>
@@ -795,8 +1371,8 @@ export function AdminPage() {
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               {[
                 {label: 'Total Appointments', value: kpis.total},
-                {label: 'Pending Queue', value: kpis.pending},
-                {label: 'Confirmed Visits', value: kpis.confirmed},
+                {label: 'Legacy Pending', value: kpis.pending},
+                {label: 'Confirmed / Checked In', value: kpis.confirmed},
                 {label: 'Scheduled Today', value: kpis.today},
               ].map((card) => (
                 <div
@@ -895,7 +1471,7 @@ export function AdminPage() {
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search reference, name, or phone..."
+                    placeholder="Search reference, patient, phone, or doctor..."
                     className="w-full pl-9 pr-3 py-2 rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] text-sm"
                   />
                 </div>
@@ -905,11 +1481,12 @@ export function AdminPage() {
                   className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-sm"
                 >
                   <option value="all">All Statuses</option>
-                  <option value="pending">Pending</option>
+                  <option value="pending">Pending (Legacy)</option>
                   <option value="confirmed">Confirmed</option>
+                  <option value="checked_in">Checked In</option>
                   <option value="completed">Completed</option>
-                  <option value="cancelled">Cancelled</option>
                   <option value="no_show">No Show</option>
+                  <option value="cancelled">Cancelled</option>
                 </select>
                 <input
                   type="date"
@@ -937,6 +1514,7 @@ export function AdminPage() {
                     <th className="py-3 pr-4 font-semibold">Date & Time</th>
                     <th className="py-3 pr-4 font-semibold">Patient</th>
                     <th className="py-3 pr-4 font-semibold">Service / Clinic</th>
+                    <th className="py-3 pr-4 font-semibold">Assigned Doctor</th>
                     <th className="py-3 pr-4 font-semibold">Status</th>
                     <th className="py-3 font-semibold text-right">Actions</th>
                   </tr>
@@ -965,11 +1543,22 @@ export function AdminPage() {
                         )}
                       </td>
                       <td className="py-3 pr-4">
+                        {appt.doctor_slug ? (
+                          <span className="font-medium">
+                            {doctorNameBySlug.get(appt.doctor_slug) || appt.doctor_slug}
+                          </span>
+                        ) : (
+                          <span className="text-xs text-[#575758] dark:text-[#94A3B8]">
+                            Unassigned
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 pr-4 whitespace-nowrap">
                         <span
                           className="font-semibold uppercase text-xs"
                           style={{color: STATUS_COLORS[appt.status]}}
                         >
-                          {appt.status}
+                          {appt.status.replace('_', ' ')}
                         </span>
                       </td>
                       <td className="py-3 text-right whitespace-nowrap">
@@ -986,20 +1575,39 @@ export function AdminPage() {
                           {(appt.status === 'pending' || appt.status === 'confirmed') && (
                             <button
                               type="button"
-                              onClick={() => void handleStatusChange(appt.id, 'completed')}
-                              className="px-2.5 py-1 rounded-lg bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                              onClick={() => void handleStatusChange(appt.id, 'checked_in')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-700 text-white text-xs font-semibold cursor-pointer"
                             >
-                              Complete
+                              <UserCheck className="w-3 h-3" aria-hidden="true" />
+                              <span>Check In</span>
                             </button>
                           )}
-                          {appt.status !== 'cancelled' && appt.status !== 'completed' && (
-                            <button
-                              type="button"
-                              onClick={() => void handleStatusChange(appt.id, 'cancelled')}
-                              className="px-2.5 py-1 rounded-lg border border-red-300 dark:border-red-800 text-red-700 dark:text-red-400 text-xs font-semibold cursor-pointer"
-                            >
-                              Cancel
-                            </button>
+                          {(appt.status === 'pending' ||
+                            appt.status === 'confirmed' ||
+                            appt.status === 'checked_in') && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void handleStatusChange(appt.id, 'completed')}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                              >
+                                Complete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleStatusChange(appt.id, 'no_show')}
+                                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-[#575758] dark:text-[#CBD5E1] text-xs font-semibold cursor-pointer"
+                              >
+                                No Show
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleStatusChange(appt.id, 'cancelled')}
+                                className="px-2.5 py-1 rounded-lg border border-red-300 dark:border-red-800 text-red-700 dark:text-red-400 text-xs font-semibold cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </>
                           )}
                         </div>
                       </td>
@@ -1008,7 +1616,7 @@ export function AdminPage() {
                   {filteredAppointments.length === 0 && (
                     <tr>
                       <td
-                        colSpan={6}
+                        colSpan={7}
                         className="py-8 text-center text-xs text-[#575758] dark:text-[#94A3B8]"
                       >
                         No appointments match the current filters.
@@ -1022,8 +1630,8 @@ export function AdminPage() {
         )}
 
         {tab === 'catalog' && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+            <div className="lg:col-span-2 rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
               <h2 className="text-base font-bold">Core Clinical Services</h2>
               <div className="space-y-3">
                 {services.map((svc) => (
@@ -1053,160 +1661,751 @@ export function AdminPage() {
               </div>
             </div>
 
-            <div className="rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
-              <h2 className="text-base font-bold">Physician Directory ([CONFIRM] Updates)</h2>
-              <div className="space-y-3">
-                {doctors.map((doc) => (
-                  <div
-                    key={doc.slug}
-                    className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-4 space-y-2"
-                  >
-                    {editingDoctorSlug === doc.slug ? (
-                      <div className="space-y-2.5">
-                        <input
-                          type="text"
-                          value={editingDoctorName}
-                          onChange={(e) => setEditingDoctorName(e.target.value)}
-                          className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-sm"
-                        />
-                        <input
-                          type="text"
-                          value={editingDoctorLangs}
-                          onChange={(e) => setEditingDoctorLangs(e.target.value)}
-                          className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
-                        />
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            onClick={() => void handleSaveDoctor(doc.slug)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#1172B0] text-white text-xs font-semibold cursor-pointer"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                            <span>Save</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setEditingDoctorSlug(null)}
-                            className="px-3 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs cursor-pointer"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <p className="text-sm font-bold">{doc.full_name_en}</p>
-                          <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
-                            {doc.role_en} · {doc.languages_en}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingDoctorSlug(doc.slug);
-                            setEditingDoctorName(doc.full_name_en);
-                            setEditingDoctorLangs(doc.languages_en);
-                          }}
-                          className="px-3 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs font-semibold hover:border-[#1172B0] cursor-pointer"
-                        >
-                          Edit
-                        </button>
-                      </div>
-                    )}
+            <div className="lg:col-span-3 rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-5">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold">Doctors & Service Assignments</h2>
+                  <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
+                    A doctor is bookable online only when active and assigned to at least one
+                    service.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAddDoctor((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Add Doctor</span>
+                </button>
+              </div>
+
+              {showAddDoctor && (
+                <form
+                  onSubmit={handleCreateDoctor}
+                  className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-[#F4F7FA] dark:bg-[#1A2942] p-4 space-y-3"
+                >
+                  <p className="text-xs font-bold">New Physician Profile</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="text"
+                      required
+                      value={newDocNameEn}
+                      onChange={(e) => setNewDocNameEn(e.target.value)}
+                      placeholder="Full Name (English) *"
+                      className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={newDocNameAm}
+                      onChange={(e) => setNewDocNameAm(e.target.value)}
+                      placeholder="Full Name (Amharic, optional)"
+                      className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={newDocRoleEn}
+                      onChange={(e) => setNewDocRoleEn(e.target.value)}
+                      placeholder="Role / Title"
+                      className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                    />
+                    <select
+                      value={newDocSpecialty}
+                      onChange={(e) => setNewDocSpecialty(e.target.value)}
+                      className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                    >
+                      <option value="">General Internal Medicine</option>
+                      {SPECIALIST_CLINICS.map((sp) => (
+                        <option key={sp.slug} value={sp.slug}>
+                          {sp.nameEn}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={newDocLangs}
+                      onChange={(e) => setNewDocLangs(e.target.value)}
+                      placeholder="Languages (e.g. Amharic · English)"
+                      className="sm:col-span-2 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#131F33] px-3 py-2 text-xs"
+                    />
                   </div>
-                ))}
+                  <div>
+                    <p className="text-[11px] font-semibold mb-1.5">Assign Services:</p>
+                    <div className="flex flex-wrap gap-3">
+                      {services.map((svc) => {
+                        const checked = newDocServices.includes(svc.slug);
+                        return (
+                          <label
+                            key={svc.slug}
+                            className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setNewDocServices((prev) => [...prev, svc.slug]);
+                                } else {
+                                  setNewDocServices((prev) => prev.filter((s) => s !== svc.slug));
+                                }
+                              }}
+                              className="rounded border-[#DCE7F3] text-[#1172B0]"
+                            />
+                            <span>{svc.title_en}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="submit"
+                      className="px-3.5 py-1.5 rounded-lg bg-[#1172B0] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Create Doctor
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAddDoctor(false)}
+                      className="px-3 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="space-y-3">
+                {doctors.map((doc) => {
+                  const assignedSet = servicesByDoctor.get(doc.slug) || new Set<string>();
+                  return (
+                    <div
+                      key={doc.slug}
+                      className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-4 space-y-3"
+                    >
+                      {editingDoctorSlug === doc.slug ? (
+                        <div className="space-y-2.5">
+                          <input
+                            type="text"
+                            value={editingDoctorName}
+                            onChange={(e) => setEditingDoctorName(e.target.value)}
+                            placeholder="Doctor Name"
+                            className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-sm"
+                          />
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              value={editingDoctorRole}
+                              onChange={(e) => setEditingDoctorRole(e.target.value)}
+                              placeholder="Role / Title"
+                              className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
+                            />
+                            <select
+                              value={editingDoctorSpecialty}
+                              onChange={(e) => setEditingDoctorSpecialty(e.target.value)}
+                              className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
+                            >
+                              <option value="">General Internal Medicine</option>
+                              {SPECIALIST_CLINICS.map((sp) => (
+                                <option key={sp.slug} value={sp.slug}>
+                                  {sp.nameEn}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <input
+                            type="text"
+                            value={editingDoctorLangs}
+                            onChange={(e) => setEditingDoctorLangs(e.target.value)}
+                            placeholder="Languages"
+                            className="w-full rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
+                          />
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveDoctor(doc.slug)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#1172B0] text-white text-xs font-semibold cursor-pointer"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Save</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingDoctorSlug(null)}
+                              className="px-3 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <p className="text-sm font-bold">{doc.full_name_en}</p>
+                            <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
+                              {doc.role_en}
+                              {doc.specialty_slug ? ` · ${doc.specialty_slug}` : ''} ·{' '}
+                              {doc.languages_en}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleDoctorActive(doc)}
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                                doc.is_active
+                                  ? 'bg-[#EAF3FA] dark:bg-[#1A2942] text-[#1172B0] dark:text-[#60A5FA]'
+                                  : 'bg-gray-100 dark:bg-slate-800 text-[#575758] dark:text-[#94A3B8]'
+                              }`}
+                            >
+                              {doc.is_active ? 'Active' : 'Inactive'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingDoctorSlug(doc.slug);
+                                setEditingDoctorName(doc.full_name_en);
+                                setEditingDoctorRole(doc.role_en);
+                                setEditingDoctorSpecialty(doc.specialty_slug || '');
+                                setEditingDoctorLangs(doc.languages_en);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] text-xs font-semibold hover:border-[#1172B0] cursor-pointer"
+                            >
+                              Edit
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="pt-2 border-t border-[#DCE7F3]/70 dark:border-[#24344D]">
+                        <p className="text-[11px] font-semibold text-[#575758] dark:text-[#94A3B8] mb-1.5">
+                          Assigned Services ({assignedSet.size}):
+                        </p>
+                        <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                          {services.map((svc) => {
+                            const checked = assignedSet.has(svc.slug);
+                            return (
+                              <label
+                                key={svc.slug}
+                                className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    void handleToggleDoctorService(doc, svc.slug, checked)
+                                  }
+                                  className="rounded border-[#DCE7F3] text-[#1172B0]"
+                                />
+                                <span>{svc.title_en}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           </div>
         )}
 
         {tab === 'schedule' && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
-              <h2 className="text-base font-bold">Weekly Slot Rules (EAT)</h2>
-              <div className="space-y-2.5">
-                {rules.map((rule) => (
-                  <div
-                    key={rule.id}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-3.5 text-sm tabular-nums"
+          <div className="space-y-6">
+            {/* ROW 1: Weekly Hours + Weekly Breaks */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <h2 className="text-base font-bold">Weekly Working Hours (EAT)</h2>
+                  <select
+                    value={scheduleScopeDoctor}
+                    onChange={(e) => setScheduleScopeDoctor(e.target.value)}
+                    className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2.5 py-1.5 text-xs font-semibold"
                   >
-                    <div>
-                      <p className="font-semibold">{WEEKDAYS[rule.weekday] || 'Day'}</p>
-                      <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
-                        {String(rule.start_time).slice(0, 5)} – {String(rule.end_time).slice(0, 5)}{' '}
-                        · {rule.slot_minutes}m slots · max {rule.max_concurrent}/slot
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleRule(rule)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                        rule.is_active
-                          ? 'bg-[#EAF3FA] dark:bg-[#1A2942] text-[#1172B0] dark:text-[#60A5FA]'
-                          : 'bg-gray-100 dark:bg-slate-800 text-[#575758] dark:text-[#94A3B8]'
-                      }`}
+                    <option value="global">Global Clinic Hours (Default)</option>
+                    {doctors.map((d) => (
+                      <option key={d.slug} value={d.slug}>
+                        {d.full_name_en}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {scheduleScopeDoctor !== 'global' && scopedRules.length === 0 && (
+                  <p className="text-xs text-[#575758] dark:text-[#94A3B8] bg-[#F4F7FA] dark:bg-[#1A2942] rounded-xl p-3">
+                    No custom schedule rows for this doctor — currently inheriting Global Clinic
+                    Hours. Add a rule below to set a custom schedule.
+                  </p>
+                )}
+
+                <form onSubmit={handleAddRule} className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  <select
+                    value={newRuleWeekday}
+                    onChange={(e) => setNewRuleWeekday(Number(e.target.value))}
+                    className="col-span-2 sm:col-span-1 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2 py-2 text-xs"
+                  >
+                    {WEEKDAYS.map((day, idx) => (
+                      <option key={day} value={idx}>
+                        {day.slice(0, 3)}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="time"
+                    value={newRuleStart}
+                    onChange={(e) => setNewRuleStart(e.target.value)}
+                    className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2 py-2 text-xs tabular-nums"
+                  />
+                  <input
+                    type="time"
+                    value={newRuleEnd}
+                    onChange={(e) => setNewRuleEnd(e.target.value)}
+                    className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2 py-2 text-xs tabular-nums"
+                  />
+                  <select
+                    value={newRuleSlotMins}
+                    onChange={(e) => setNewRuleSlotMins(Number(e.target.value))}
+                    className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2 py-2 text-xs tabular-nums"
+                  >
+                    <option value={15}>15m</option>
+                    <option value={30}>30m</option>
+                    <option value={45}>45m</option>
+                    <option value={60}>60m</option>
+                  </select>
+                  <button
+                    type="submit"
+                    className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg bg-[#1172B0] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Add</span>
+                  </button>
+                </form>
+
+                <div className="space-y-2">
+                  {scopedRules.map((rule) => (
+                    <div
+                      key={rule.id}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-3 text-sm tabular-nums"
                     >
-                      {rule.is_active ? 'Open' : 'Paused'}
-                    </button>
-                  </div>
-                ))}
+                      <div>
+                        <p className="font-semibold text-xs sm:text-sm">
+                          {WEEKDAYS[rule.weekday] || 'Day'}
+                        </p>
+                        <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
+                          {String(rule.start_time).slice(0, 5)} –{' '}
+                          {String(rule.end_time).slice(0, 5)} · {rule.slot_minutes}m step
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleRule(rule)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
+                            rule.is_active
+                              ? 'bg-[#EAF3FA] dark:bg-[#1A2942] text-[#1172B0] dark:text-[#60A5FA]'
+                              : 'bg-gray-100 dark:bg-slate-800 text-[#575758] dark:text-[#94A3B8]'
+                          }`}
+                        >
+                          {rule.is_active ? 'Open' : 'Paused'}
+                        </button>
+                        {rule.doctor_slug !== null && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteRule(rule.id)}
+                            aria-label="Delete doctor rule"
+                            className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
+                <h2 className="text-base font-bold">Weekly Breaks (Lunch / Rounds)</h2>
+                <form onSubmit={handleAddBreak} className="grid grid-cols-2 sm:grid-cols-6 gap-2">
+                  <select
+                    value={newBreakDoctor}
+                    onChange={(e) => setNewBreakDoctor(e.target.value)}
+                    className="col-span-2 sm:col-span-2 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2 py-2 text-xs"
+                  >
+                    <option value="global">All Doctors</option>
+                    {doctors.map((d) => (
+                      <option key={d.slug} value={d.slug}>
+                        {d.full_name_en}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={newBreakWeekday}
+                    onChange={(e) => setNewBreakWeekday(Number(e.target.value))}
+                    className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2 py-2 text-xs"
+                  >
+                    {WEEKDAYS.map((day, idx) => (
+                      <option key={day} value={idx}>
+                        {day.slice(0, 3)}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="time"
+                    value={newBreakStart}
+                    onChange={(e) => setNewBreakStart(e.target.value)}
+                    className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2 py-2 text-xs tabular-nums"
+                  />
+                  <input
+                    type="time"
+                    value={newBreakEnd}
+                    onChange={(e) => setNewBreakEnd(e.target.value)}
+                    className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2 py-2 text-xs tabular-nums"
+                  />
+                  <button
+                    type="submit"
+                    className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg bg-[#1172B0] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Add</span>
+                  </button>
+                  <input
+                    type="text"
+                    value={newBreakLabel}
+                    onChange={(e) => setNewBreakLabel(e.target.value)}
+                    placeholder="Break label (e.g. Lunch)"
+                    className="col-span-2 sm:col-span-6 rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-1.5 text-xs"
+                  />
+                </form>
+
+                <div className="space-y-2">
+                  {breaks.map((br) => (
+                    <div
+                      key={br.id}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-3 text-xs tabular-nums"
+                    >
+                      <div>
+                        <p className="font-semibold">
+                          {WEEKDAYS[br.weekday]} · {String(br.start_time).slice(0, 5)}–
+                          {String(br.end_time).slice(0, 5)}
+                        </p>
+                        <p className="text-[#575758] dark:text-[#94A3B8]">
+                          {br.doctor_slug
+                            ? doctorNameBySlug.get(br.doctor_slug) || br.doctor_slug
+                            : 'All Doctors'}{' '}
+                          · {br.label}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteBreak(br.id)}
+                        aria-label="Delete break"
+                        className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                  {breaks.length === 0 && (
+                    <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
+                      No recurring weekly breaks configured.
+                    </p>
+                  )}
+                </div>
               </div>
             </div>
 
-            <div className="rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
-              <h2 className="text-base font-bold">Holidays & Closed Booking Dates</h2>
-              <form onSubmit={handleAddClosedDate} className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                <input
-                  type="date"
-                  required
-                  value={newClosedDate}
-                  onChange={(e) => setNewClosedDate(e.target.value)}
-                  className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-sm tabular-nums"
-                />
-                <input
-                  type="text"
-                  value={newClosedReason}
-                  onChange={(e) => setNewClosedReason(e.target.value)}
-                  placeholder="Holiday reason"
-                  className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-sm"
-                />
-                <button
-                  type="submit"
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-sm font-semibold cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" aria-hidden="true" />
-                  <span>Block Date</span>
-                </button>
-              </form>
-
-              <div className="space-y-2">
-                {closedDates.map((d) => (
-                  <div
-                    key={d.date}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-3 text-sm tabular-nums"
-                  >
-                    <div>
-                      <span className="font-bold">{d.date}</span>
-                      <span className="text-xs text-[#575758] dark:text-[#94A3B8] ml-2">
-                        {d.reason}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteClosedDate(d.date)}
-                      aria-label={`Remove closed date ${d.date}`}
-                      className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+            {/* ROW 2: Doctor Time Off (+ Affected Appointments Reassignment) & Closed Dates */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
+                <h2 className="text-base font-bold">Doctor Time Off (Full Day or Partial)</h2>
+                <form onSubmit={handleAddTimeOff} className="space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <select
+                      required
+                      value={newOffDoctor}
+                      onChange={(e) => setNewOffDoctor(e.target.value)}
+                      className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      {doctors.map((d) => (
+                        <option key={d.slug} value={d.slug}>
+                          {d.full_name_en}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="date"
+                      required
+                      value={newOffDate}
+                      onChange={(e) => setNewOffDate(e.target.value)}
+                      className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs tabular-nums"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={newOffFullDay}
+                        onChange={(e) => setNewOffFullDay(e.target.checked)}
+                        className="rounded border-[#DCE7F3] text-[#1172B0]"
+                      />
+                      <span>Full Day Off</span>
+                    </label>
+                    {!newOffFullDay && (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="time"
+                          value={newOffStart}
+                          onChange={(e) => setNewOffStart(e.target.value)}
+                          className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2.5 py-1.5 text-xs tabular-nums"
+                        />
+                        <span className="text-xs">to</span>
+                        <input
+                          type="time"
+                          value={newOffEnd}
+                          onChange={(e) => setNewOffEnd(e.target.value)}
+                          className="rounded-lg border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-2.5 py-1.5 text-xs tabular-nums"
+                        />
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newOffReason}
+                      onChange={(e) => setNewOffReason(e.target.value)}
+                      placeholder="Reason (e.g. Conference / Leave)"
+                      className="flex-1 rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-xs"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Add Time Off</span>
                     </button>
                   </div>
-                ))}
-                {closedDates.length === 0 && (
-                  <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
-                    No closed dates scheduled.
-                  </p>
+                </form>
+
+                {affectedAppts.length > 0 && (
+                  <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 p-4 space-y-2.5">
+                    <p className="text-xs font-bold text-amber-900 dark:text-amber-300">
+                      Overlapping Appointments Affected ({affectedAppts.length})
+                    </p>
+                    <p className="text-[11px] text-amber-800 dark:text-amber-400">
+                      Reassign each appointment to another free qualified doctor (notifies patient on
+                      Telegram if connected), or cancel it.
+                    </p>
+                    <div className="space-y-2">
+                      {affectedAppts.map((appt) => (
+                        <div
+                          key={appt.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white dark:bg-[#131F33] border border-amber-200 dark:border-amber-800 p-2.5 text-xs"
+                        >
+                          <div>
+                            <span className="font-bold tabular-nums">{appt.reference_code}</span> ·{' '}
+                            <span>{appt.patient_name}</span> ({appt.start_time.slice(0, 5)})
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={reassigningId === appt.id}
+                              onClick={() => void handleReassignAffected(appt)}
+                              className="px-2.5 py-1 rounded-lg bg-[#1172B0] text-white font-semibold cursor-pointer disabled:opacity-60"
+                            >
+                              {reassigningId === appt.id
+                                ? 'Reassigning...'
+                                : 'Reassign & Notify'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleStatusChange(appt.id, 'cancelled')}
+                              className="px-2 py-1 rounded-lg border border-red-300 text-red-700 font-semibold cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 )}
+
+                <div className="space-y-2">
+                  {timeOffList.map((off) => (
+                    <div
+                      key={off.id}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-3 text-xs tabular-nums"
+                    >
+                      <div>
+                        <p className="font-bold">
+                          {off.off_date} ·{' '}
+                          {off.start_time && off.end_time
+                            ? `${String(off.start_time).slice(0, 5)}–${String(off.end_time).slice(0, 5)}`
+                            : 'Full Day'}
+                        </p>
+                        <p className="text-[#575758] dark:text-[#94A3B8]">
+                          {doctorNameBySlug.get(off.doctor_slug) || off.doctor_slug} · {off.reason}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteTimeOff(off.id)}
+                        aria-label="Remove time off"
+                        className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                  {timeOffList.length === 0 && (
+                    <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
+                      No doctor time-off entries scheduled.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-6">
+                <div className="rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
+                  <h2 className="text-base font-bold">Holidays & Closed Booking Dates</h2>
+                  <form
+                    onSubmit={handleAddClosedDate}
+                    className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+                  >
+                    <input
+                      type="date"
+                      required
+                      value={newClosedDate}
+                      onChange={(e) => setNewClosedDate(e.target.value)}
+                      className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-sm tabular-nums"
+                    />
+                    <input
+                      type="text"
+                      value={newClosedReason}
+                      onChange={(e) => setNewClosedReason(e.target.value)}
+                      placeholder="Holiday reason"
+                      className="rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-sm"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-sm font-semibold cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" aria-hidden="true" />
+                      <span>Block Date</span>
+                    </button>
+                  </form>
+
+                  <div className="space-y-2">
+                    {closedDates.map((d) => (
+                      <div
+                        key={d.date}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-[#DCE7F3] dark:border-[#24344D] p-3 text-sm tabular-nums"
+                      >
+                        <div>
+                          <span className="font-bold">{d.date}</span>
+                          <span className="text-xs text-[#575758] dark:text-[#94A3B8] ml-2">
+                            {d.reason}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteClosedDate(d.date)}
+                          aria-label={`Remove closed date ${d.date}`}
+                          className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))}
+                    {closedDates.length === 0 && (
+                      <p className="text-xs text-[#575758] dark:text-[#94A3B8]">
+                        No closed dates scheduled.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl bg-white dark:bg-[#131F33] border border-[#DCE7F3] dark:border-[#24344D] p-6 space-y-4">
+                  <h2 className="text-base font-bold">Auto-Assignment & Cutoff Settings</h2>
+                  <form onSubmit={handleSaveSettings} className="space-y-3.5">
+                    <div>
+                      <label
+                        htmlFor="settings-strategy"
+                        className="block text-xs font-semibold mb-1"
+                      >
+                        Doctor Assignment Strategy
+                      </label>
+                      <select
+                        id="settings-strategy"
+                        value={settings.assignment_strategy}
+                        onChange={(e) =>
+                          setSettings((prev) => ({
+                            ...prev,
+                            assignment_strategy: e.target.value as AssignmentStrategy,
+                          }))
+                        }
+                        className="w-full rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-sm"
+                      >
+                        <option value="least_busy">Least Busy (Fewest bookings today)</option>
+                        <option value="round_robin">Round Robin (Rotate across doctors)</option>
+                        <option value="earliest_free">Earliest Free (Longest idle window)</option>
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label
+                          htmlFor="settings-min-notice"
+                          className="block text-xs font-semibold mb-1"
+                        >
+                          Minimum Notice (mins)
+                        </label>
+                        <input
+                          id="settings-min-notice"
+                          type="number"
+                          min={0}
+                          value={settings.min_notice_minutes}
+                          onChange={(e) =>
+                            setSettings((prev) => ({
+                              ...prev,
+                              min_notice_minutes: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-sm tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="settings-cancel-cutoff"
+                          className="block text-xs font-semibold mb-1"
+                        >
+                          Cancel Cutoff (mins)
+                        </label>
+                        <input
+                          id="settings-cancel-cutoff"
+                          type="number"
+                          min={0}
+                          value={settings.cancel_cutoff_minutes}
+                          onChange={(e) =>
+                            setSettings((prev) => ({
+                              ...prev,
+                              cancel_cutoff_minutes: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full rounded-xl border border-[#DCE7F3] dark:border-[#24344D] bg-white dark:bg-[#1A2942] px-3 py-2 text-sm tabular-nums"
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={savingSettings}
+                      className="px-5 py-2.5 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {savingSettings ? 'Saving...' : 'Save Settings'}
+                    </button>
+                  </form>
+                </div>
               </div>
             </div>
           </div>
