@@ -1,6 +1,10 @@
 import {
-  addMinutesToTime,
-  computeAvailability,
+  checkCancellationCutoff,
+  pickDoctorForReschedule,
+  SlotConflictError,
+} from '../_lib/assignmentService.js';
+import {
+  fetchDoctorDisplayMap,
   hashManageToken,
   isValidIsoDate,
   isValidTimeSlot,
@@ -69,8 +73,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       return res.status(404).json({detail: 'Appointment not found. Check your code and phone.'});
     }
 
+    const doctorSlug = appointment.doctor_slug ? String(appointment.doctor_slug) : null;
+    const doctorMap = await fetchDoctorDisplayMap(supabase, [doctorSlug]);
+    const currentDoctorInfo = doctorSlug ? doctorMap.get(doctorSlug) || null : null;
+
     if (req.method === 'GET') {
-      return res.status(200).json(serializeAppointment(appointment));
+      return res.status(200).json(serializeAppointment(appointment, undefined, currentDoctorInfo));
     }
 
     if (req.method === 'PATCH') {
@@ -86,25 +94,26 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         return res.status(400).json({detail: 'Invalid appointment date or time slot.'});
       }
 
-      const availability = await computeAvailability(
-        supabase,
+      const {
+        doctorSlug: nextDoctorSlug,
+        endTime,
+        assignedDoctor,
+      } = await pickDoctorForReschedule(supabase, {
+        appointmentId: String(appointment.id),
+        serviceSlug: appointment.service_slug ? String(appointment.service_slug) : null,
+        specialtySlug: appointment.specialty_slug ? String(appointment.specialty_slug) : null,
+        currentDoctorSlug: doctorSlug,
         nextDate,
-        String(appointment.doctor_slug || 'any'),
-      );
-      if (availability.is_closed) {
-        return res.status(409).json({detail: availability.closed_reason || 'Clinic closed.'});
-      }
-      const slot = availability.slots.find((s) => s.time === nextTime);
-      if (!slot || !slot.available) {
-        return res.status(409).json({detail: 'Selected slot is no longer available.'});
-      }
+        nextTime,
+      });
 
       const {data: updated, error: updateErr} = await supabase
         .from('clinic_appointments')
         .update({
+          doctor_slug: nextDoctorSlug,
           appointment_date: nextDate,
           start_time: nextTime,
-          end_time: addMinutesToTime(nextTime, 30),
+          end_time: endTime,
           reminder_24h_sent: false,
           reminder_2h_sent: false,
         })
@@ -112,14 +121,41 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         .select('*')
         .single();
 
-      if (updateErr) return res.status(400).json({detail: updateErr.message});
-      return res.status(200).json(serializeAppointment(updated as Record<string, unknown>));
+      if (updateErr) {
+        if (updateErr.code === '23P01' || String(updateErr.message).includes('excl_clinic_appointments')) {
+          return res.status(409).json({
+            detail: 'Selected slot was just taken. Please pick another time.',
+            code: 'SLOT_UNAVAILABLE',
+          });
+        }
+        return res.status(400).json({detail: updateErr.message});
+      }
+
+      return res
+        .status(200)
+        .json(serializeAppointment(updated as Record<string, unknown>, undefined, assignedDoctor));
     }
 
     if (req.method === 'POST' && action === 'cancel') {
       if (appointment.status === 'cancelled') {
-        return res.status(200).json(serializeAppointment(appointment));
+        return res.status(200).json(serializeAppointment(appointment, undefined, currentDoctorInfo));
       }
+      if (appointment.status === 'completed') {
+        return res.status(400).json({detail: 'Completed appointments cannot be cancelled.'});
+      }
+
+      const cutoff = await checkCancellationCutoff(supabase, {
+        appointment_date: String(appointment.appointment_date),
+        start_time: String(appointment.start_time),
+      });
+      if (!cutoff.allowed) {
+        return res.status(409).json({
+          detail: cutoff.message,
+          code: 'CANCEL_CUTOFF_PASSED',
+          cutoff_minutes: cutoff.cutoffMinutes,
+        });
+      }
+
       const body = parseJsonBody<{reason?: string}>(req);
       const reason = String(body.reason || '').trim().slice(0, 240);
       const existingNotes = String(appointment.notes || '').trim();
@@ -138,11 +174,19 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         .single();
 
       if (cancelErr) return res.status(400).json({detail: cancelErr.message});
-      return res.status(200).json(serializeAppointment(updated as Record<string, unknown>));
+      return res
+        .status(200)
+        .json(serializeAppointment(updated as Record<string, unknown>, undefined, currentDoctorInfo));
     }
 
     return res.status(405).json({detail: 'Method not allowed'});
   } catch (err) {
+    if (err instanceof SlotConflictError) {
+      return res.status(409).json({
+        detail: err.message,
+        code: err.code,
+      });
+    }
     return res.status(503).json({
       detail: err instanceof Error ? err.message : 'Unable to process request',
     });
