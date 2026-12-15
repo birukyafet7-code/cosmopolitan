@@ -5,6 +5,7 @@ import {
   CalendarDays,
   Check,
   CheckCircle2,
+  Copy,
   Download,
   Lock,
   LogOut,
@@ -122,6 +123,9 @@ function sanitizeCsvCell(val: unknown): string {
 export function AdminPage() {
   const [darkMode, setDarkMode] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
+  const [staffLoading, setStaffLoading] = useState(false);
+  const [staffLookupError, setStaffLookupError] = useState('');
+  const [staffRefreshTick, setStaffRefreshTick] = useState(0);
   const [user, setUser] = useState<User | null>(null);
   const [staffProfile, setStaffProfile] = useState<StaffRow | null>(null);
   const [authError, setAuthError] = useState('');
@@ -129,6 +133,7 @@ export function AdminPage() {
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [signingIn, setSigningIn] = useState(false);
+  const [copiedSql, setCopiedSql] = useState(false);
 
   const [tab, setTab] = useState<AdminTab>('overview');
   const [dataLoading, setDataLoading] = useState(false);
@@ -195,56 +200,93 @@ export function AdminPage() {
     }
   }, []);
 
-  const checkStaffAccess = useCallback(
-    async (nextUser: User | null) => {
-      setUser(nextUser);
-      if (!nextUser) {
-        setStaffProfile(null);
-        setAuthLoading(false);
-        return;
-      }
-
-      const {data, error} = await supabase
-        .from('clinic_staff_users')
-        .select('*')
-        .eq('user_id', nextUser.id)
-        .maybeSingle();
-
-      if (error || !data) {
-        setStaffProfile(null);
-        setAuthLoading(false);
-        return;
-      }
-
-      setStaffProfile(data as StaffRow);
-      setAuthLoading(false);
-      void loadAllData();
-    },
-    [loadAllData],
-  );
-
   useEffect(() => {
     if (!isSupabaseClientConfigured) {
       setAuthLoading(false);
       return;
     }
 
-    supabase.auth.getSession().then(({data}) => {
-      void checkStaffAccess(data.session?.user ?? null);
+    let mounted = true;
+
+    supabase.auth.getSession().then(({data, error}) => {
+      if (!mounted) return;
+      if (error) {
+        setAuthError(error.message);
+      }
+      setUser(data.session?.user ?? null);
+      setAuthLoading(false);
     });
 
-    const {data: listener} = supabase.auth.onAuthStateChange((_event, session) => {
-      void checkStaffAccess(session?.user ?? null);
+    const {data: listener} = supabase.auth.onAuthStateChange((event, session) => {
+      if (!mounted) return;
+      // Keep callback purely synchronous (no Supabase queries inside onAuthStateChange)
+      if (event === 'SIGNED_OUT') {
+        setUser(null);
+        setStaffProfile(null);
+        setStaffLookupError('');
+        setAppointments([]);
+        setAuthLoading(false);
+        return;
+      }
+      setUser(session?.user ?? null);
+      setAuthLoading(false);
     });
 
     return () => {
+      mounted = false;
       listener.subscription.unsubscribe();
     };
-  }, [checkStaffAccess]);
+  }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setStaffProfile(null);
+      setStaffLookupError('');
+      setStaffLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    async function verifyStaff() {
+      setStaffLoading(true);
+      setStaffLookupError('');
+      try {
+        const {data, error} = await supabase
+          .from('clinic_staff_users')
+          .select('*')
+          .eq('user_id', user!.id)
+          .maybeSingle();
+
+        if (cancelled) return;
+        if (error) {
+          setStaffLookupError(error.message);
+          setStaffProfile(null);
+        } else if (!data) {
+          setStaffProfile(null);
+        } else {
+          setStaffProfile(data as StaffRow);
+          void loadAllData();
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setStaffLookupError(err instanceof Error ? err.message : 'Unable to verify staff role.');
+        }
+      } finally {
+        if (!cancelled) setStaffLoading(false);
+      }
+    }
+
+    void verifyStaff();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, staffRefreshTick, loadAllData]);
 
   const handleSignIn = async (e: FormEvent) => {
     e.preventDefault();
     setAuthError('');
+    setStaffLookupError('');
     setSigningIn(true);
     try {
       const {data, error} = await supabase.auth.signInWithPassword({
@@ -253,8 +295,8 @@ export function AdminPage() {
       });
       if (error) {
         setAuthError(error.message);
-      } else {
-        await checkStaffAccess(data.user);
+      } else if (data.user) {
+        setUser(data.user);
       }
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
@@ -265,7 +307,9 @@ export function AdminPage() {
 
   const handleSignOut = async () => {
     await supabase.auth.signOut();
+    setUser(null);
     setStaffProfile(null);
+    setStaffLookupError('');
     setAppointments([]);
   };
 
@@ -499,7 +543,7 @@ export function AdminPage() {
     );
   }
 
-  if (authLoading) {
+  if (authLoading || (user && staffLoading && !staffProfile)) {
     return (
       <div className="min-h-screen bg-[#F4F7FA] flex items-center justify-center text-sm text-[#575758]">
         Checking staff session...
@@ -522,24 +566,71 @@ export function AdminPage() {
             </p>
           </div>
 
-          {user && !staffProfile && (
-            <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-900 space-y-2">
-              <p className="font-semibold">
-                Signed in as {user.email}, but not registered in clinic_staff_users.
-              </p>
-              <p>Run this SQL in Supabase SQL Editor to grant staff access:</p>
-              <pre className="bg-white border border-amber-200 rounded p-2 overflow-x-auto text-[11px]">
-                {`INSERT INTO public.clinic_staff_users (user_id, email, full_name, role)\nVALUES ('${user.id}', '${user.email}', 'Clinic Admin', 'admin');`}
-              </pre>
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="underline font-semibold cursor-pointer"
-              >
-                Sign out and switch account
-              </button>
+          {user && staffLookupError && (
+            <div className="rounded-xl bg-red-50 border border-red-200 p-4 text-xs text-red-800 space-y-2">
+              <p className="font-semibold">Unable to verify staff permissions: {staffLookupError}</p>
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setStaffRefreshTick((n) => n + 1)}
+                  className="px-3 py-1.5 rounded-lg bg-red-700 text-white font-semibold cursor-pointer"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="underline font-semibold cursor-pointer"
+                >
+                  Sign out
+                </button>
+              </div>
             </div>
           )}
+
+          {user && !staffProfile && !staffLookupError && (() => {
+            const staffSql = `INSERT INTO public.clinic_staff_users (user_id, email, full_name, role)\nVALUES ('${user.id}', '${user.email}', 'Clinic Admin', 'admin')\nON CONFLICT (user_id) DO NOTHING;`;
+            return (
+              <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 text-xs text-amber-900 space-y-2.5">
+                <p className="font-semibold">
+                  Signed in as {user.email}, but not registered in clinic_staff_users.
+                </p>
+                <p>Run this SQL in Supabase SQL Editor to grant staff access:</p>
+                <pre className="bg-white border border-amber-200 rounded p-2.5 whitespace-pre-wrap break-all text-[11px] leading-relaxed">
+                  {staffSql}
+                </pre>
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(staffSql).then(() => {
+                        setCopiedSql(true);
+                        setTimeout(() => setCopiedSql(false), 2000);
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-900 text-white font-semibold cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{copiedSql ? 'Copied!' : 'Copy SQL'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStaffRefreshTick((n) => n + 1)}
+                    className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-amber-900 font-semibold cursor-pointer"
+                  >
+                    Re-check Access
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    className="underline font-semibold cursor-pointer"
+                  >
+                    Sign out
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {authError && (
             <div
