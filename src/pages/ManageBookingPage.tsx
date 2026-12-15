@@ -5,6 +5,8 @@ import {Link, useSearchParams} from 'react-router-dom';
 import {
   type AppointmentDetail,
   ApiUnavailableError,
+  ApiValidationError,
+  type AvailabilitySlot,
   cancelAppointmentApi,
   fetchAvailability,
   getManageAppointmentApi,
@@ -30,13 +32,14 @@ export function ManageBookingPage({lang}: {lang: LangCode}) {
 
   const [newDate, setNewDate] = useState('');
   const [newTime, setNewTime] = useState('10:00');
-  const [availableSlots, setAvailableSlots] = useState<string[]>([
-    '09:00',
-    '10:00',
-    '10:30',
-    '11:30',
-    '14:00',
-    '15:00',
+  const [slotsRefreshTick, setSlotsRefreshTick] = useState(0);
+  const [availabilitySlots, setAvailabilitySlots] = useState<AvailabilitySlot[]>([
+    {time: '09:00', available: true, remaining: 1},
+    {time: '10:00', available: true, remaining: 1},
+    {time: '10:30', available: true, remaining: 1},
+    {time: '11:30', available: true, remaining: 1},
+    {time: '14:00', available: true, remaining: 1},
+    {time: '15:00', available: true, remaining: 1},
   ]);
   const [cancelReason, setCancelReason] = useState('');
 
@@ -63,20 +66,22 @@ export function ManageBookingPage({lang}: {lang: LangCode}) {
 
   useEffect(() => {
     if (!newDate || !appointment) return;
-    fetchAvailability(newDate, appointment.doctor_slug || 'any')
+    fetchAvailability(newDate, {
+      serviceSlug: appointment.service_slug,
+      specialtySlug: appointment.specialty_slug,
+    })
       .then((res) => {
-        const openTimes = res.slots.filter((s) => s.available).map((s) => s.time);
-        if (openTimes.length > 0) {
-          setAvailableSlots(openTimes);
-          if (!openTimes.includes(newTime)) {
-            setNewTime(openTimes[0]);
-          }
-        }
+        setAvailabilitySlots(res.slots);
+        const firstOpen = res.slots.find((s) => s.available);
+        setNewTime((prev) => {
+          if (res.slots.some((s) => s.time === prev && s.available)) return prev;
+          return firstOpen ? firstOpen.time : '';
+        });
       })
       .catch(() => {
         // Keep fallback slots
       });
-  }, [newDate, appointment]);
+  }, [newDate, appointment, slotsRefreshTick]);
 
   const authCriteria = () =>
     lookupMode === 'token' && token.trim()
@@ -122,7 +127,12 @@ export function ManageBookingPage({lang}: {lang: LangCode}) {
             : 'Appointment rescheduled successfully.',
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not reschedule.');
+      if (err instanceof ApiValidationError && err.status === 409) {
+        setError(t('bookingCard.slotTakenError'));
+        setSlotsRefreshTick((n) => n + 1);
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not reschedule.');
+      }
     } finally {
       setLoading(false);
     }
@@ -295,17 +305,37 @@ export function ManageBookingPage({lang}: {lang: LangCode}) {
               </div>
 
               <div className="rounded-xl bg-[#F4F7FA] border border-[#DCE7F3] p-4 space-y-2 text-sm tabular-nums">
-                <div className="flex justify-between">
-                  <span className="text-[#575758]">Patient</span>
+                <div className="flex justify-between gap-4">
+                  <span className="text-[#575758]">
+                    {lang === 'am' ? 'ታካሚ' : lang === 'om' ? 'Dhukkubsataa' : 'Patient'}
+                  </span>
                   <span className="font-semibold text-[#0F2544]">{appointment.patient_name}</span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-[#575758]">Status</span>
+                <div className="flex justify-between gap-4">
+                  <span className="text-[#575758]">
+                    {lang === 'am' ? 'ሁኔታ' : lang === 'om' ? 'Haala' : 'Status'}
+                  </span>
                   <span className="font-bold uppercase text-[#1172B0]">{appointment.status}</span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-[#575758]">Scheduled Visit</span>
-                  <span className="font-semibold text-[#0F2544]">
+                {(appointment.doctor_name || appointment.doctor_name_en) && (
+                  <div className="flex justify-between gap-4">
+                    <span className="text-[#575758]">{t('bookingCard.assignedDoctorLabel')}</span>
+                    <span className="font-semibold text-[#0F2544] text-right">
+                      {lang === 'am'
+                        ? appointment.doctor_name_am ||
+                          appointment.doctor_name ||
+                          appointment.doctor_name_en
+                        : lang === 'om'
+                          ? appointment.doctor_name_om ||
+                            appointment.doctor_name ||
+                            appointment.doctor_name_en
+                          : appointment.doctor_name_en || appointment.doctor_name}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between gap-4">
+                  <span className="text-[#575758]">{t('bookingCard.visitWindowLabel')}</span>
+                  <span className="font-semibold text-[#0F2544] text-right">
                     {appointment.appointment_date} · {appointment.start_time.slice(0, 5)} (
                     {lang === 'am'
                       ? appointment.ethiopian_date?.display_am
@@ -318,7 +348,13 @@ export function ManageBookingPage({lang}: {lang: LangCode}) {
               {appointment.status !== 'cancelled' && appointment.status !== 'completed' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pt-2">
                   <div className="space-y-3">
-                    <h3 className="text-sm font-bold text-[#0F2544]">Reschedule Visit</h3>
+                    <h3 className="text-sm font-bold text-[#0F2544]">
+                      {lang === 'am'
+                        ? 'ቀን እና ሰዓት ቀይር'
+                        : lang === 'om'
+                          ? 'Guyyaa fi Sa’aatii Jijjiiri'
+                          : 'Reschedule Visit'}
+                    </h3>
                     <input
                       type="date"
                       value={newDate}
@@ -330,19 +366,39 @@ export function ManageBookingPage({lang}: {lang: LangCode}) {
                       onChange={(e) => setNewTime(e.target.value)}
                       className="w-full rounded-xl border border-[#DCE7F3] px-3 py-2 text-sm tabular-nums bg-white"
                     >
-                      {availableSlots.map((slot) => (
-                        <option key={slot} value={slot}>
-                          {slot}
+                      {availabilitySlots.length === 0 && (
+                        <option value="">
+                          {lang === 'am'
+                            ? 'ክፍት ሰዓት የለም'
+                            : lang === 'om'
+                              ? 'Sa’aatiin banaa hin jiru'
+                              : 'No open times'}
+                        </option>
+                      )}
+                      {availabilitySlots.map((slot) => (
+                        <option key={slot.time} value={slot.time} disabled={!slot.available}>
+                          {slot.time}
+                          {!slot.available
+                            ? lang === 'am'
+                              ? ' (ተይዟል)'
+                              : lang === 'om'
+                                ? ' (Qabame)'
+                                : ' (Full)'
+                            : ''}
                         </option>
                       ))}
                     </select>
                     <button
                       type="button"
                       onClick={handleReschedule}
-                      disabled={loading}
+                      disabled={loading || !newTime}
                       className="w-full py-2.5 px-4 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
                     >
-                      Save New Date & Time
+                      {lang === 'am'
+                        ? 'አዲሱን ሰዓት አረጋግጥ'
+                        : lang === 'om'
+                          ? 'Sa’aatii Haaraa Mirkaneessi'
+                          : 'Save New Date & Time'}
                     </button>
                   </div>
 
