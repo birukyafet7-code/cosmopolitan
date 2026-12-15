@@ -5,8 +5,8 @@ const env =
     ? (import.meta as unknown as {env?: Record<string, string | undefined>}).env
     : undefined;
 
-const supabaseUrl = env?.VITE_SUPABASE_URL || '';
-const supabaseAnonKey = env?.VITE_SUPABASE_ANON_KEY || '';
+const supabaseUrl = (env?.VITE_SUPABASE_URL || '').trim();
+const supabaseAnonKey = (env?.VITE_SUPABASE_ANON_KEY || '').trim();
 
 export const isSupabaseClientConfigured = Boolean(supabaseUrl && supabaseAnonKey);
 
@@ -17,6 +17,7 @@ export const supabase: SupabaseClient = createClient(
     auth: {
       persistSession: typeof window !== 'undefined',
       autoRefreshToken: typeof window !== 'undefined',
+      detectSessionInUrl: false,
     },
   },
 );
