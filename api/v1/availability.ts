@@ -1,4 +1,4 @@
-import {getServiceAvailability} from '../_lib/assignmentService.js';
+import {getBookableCatalog, getServiceAvailability} from '../_lib/assignmentService.js';
 import {addisNowParts, isValidIsoDate} from '../_lib/clinicLogic.js';
 import {
   type ApiRequest,
@@ -10,6 +10,19 @@ import {
 export default async function handler(req: ApiRequest, res: ApiResponse) {
   if (req.method !== 'GET') {
     return res.status(405).json({detail: 'Method not allowed'});
+  }
+
+  const mode = getQueryParam(req, 'mode');
+  if (mode === 'catalog') {
+    try {
+      const supabase = getSupabaseAdmin();
+      const catalog = await getBookableCatalog(supabase);
+      return res.status(200).json(catalog);
+    } catch (err) {
+      return res.status(503).json({
+        detail: err instanceof Error ? err.message : 'Unable to fetch clinic catalog',
+      });
+    }
   }
 
   const rawDate = getQueryParam(req, 'date');
