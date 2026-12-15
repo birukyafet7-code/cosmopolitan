@@ -19,6 +19,7 @@ import {Link, useSearchParams} from 'react-router-dom';
 import {
   type AppointmentDetail,
   ApiUnavailableError,
+  ApiValidationError,
   type AvailabilitySlot,
   createAppointmentApi,
   fetchAvailability,
@@ -27,7 +28,6 @@ import {
   CLINIC_INFO,
   CORE_SERVICES,
   type LangCode,
-  PLACEHOLDER_DOCTORS,
   SPECIALIST_CLINICS,
 } from '../config/clinic';
 import {toEthiopianDate} from '../utils/ethiopianDate';
@@ -163,10 +163,10 @@ export function BookingWizard({
     return '';
   });
 
-  const [doctorSlug, setDoctorSlug] = useState<string>('any');
   const [appointmentDate, setAppointmentDate] = useState<string>(() => getTomorrowIso());
   const [slots, setSlots] = useState<AvailabilitySlot[]>(FALLBACK_SLOTS);
   const [slotsLoading, setSlotsLoading] = useState(false);
+  const [slotsRefreshTick, setSlotsRefreshTick] = useState(0);
   const [isClosed, setIsClosed] = useState(false);
   const [closedReason, setClosedReason] = useState('');
   const [startTime, setStartTime] = useState('10:00');
@@ -196,21 +196,25 @@ export function BookingWizard({
     setIsClosed(false);
     setClosedReason('');
 
-    fetchAvailability(appointmentDate, doctorSlug)
+    fetchAvailability(appointmentDate, {
+      serviceSlug,
+      specialtySlug: specialtySlug || null,
+    })
       .then((res) => {
         if (cancelled) return;
         setIsClosed(res.is_closed);
         setClosedReason(res.closed_reason);
-        setSlots(res.slots.length > 0 ? res.slots : FALLBACK_SLOTS);
+        setSlots(res.slots);
         if (res.ethiopian_date) {
           setEthDateLabel(
             lang === 'am' ? res.ethiopian_date.display_am : res.ethiopian_date.display_en,
           );
         }
         const openFirst = res.slots.find((s) => s.available);
-        if (openFirst && !res.slots.some((s) => s.time === startTime && s.available)) {
-          setStartTime(openFirst.time);
-        }
+        setStartTime((prev) => {
+          if (res.slots.some((s) => s.time === prev && s.available)) return prev;
+          return openFirst ? openFirst.time : '';
+        });
       })
       .catch(() => {
         if (cancelled) return;
@@ -223,7 +227,7 @@ export function BookingWizard({
     return () => {
       cancelled = true;
     };
-  }, [appointmentDate, doctorSlug, lang]);
+  }, [appointmentDate, serviceSlug, specialtySlug, lang, slotsRefreshTick]);
 
   const stepLabels = [
     t('bookingCard.steps.service'),
@@ -284,7 +288,6 @@ export function BookingWizard({
         booking_type: bookingType,
         service_slug: serviceSlug,
         specialty_slug: specialtySlug || undefined,
-        doctor_slug: doctorSlug !== 'any' ? doctorSlug : undefined,
         appointment_date: appointmentDate,
         start_time: startTime,
         full_name: fullName.trim(),
@@ -303,6 +306,10 @@ export function BookingWizard({
       if (err instanceof ApiUnavailableError) {
         setOfflineFallback(true);
         setStep(5);
+      } else if (err instanceof ApiValidationError && err.status === 409) {
+        setErrorMsg(t('bookingCard.slotTakenError'));
+        setSlotsRefreshTick((n) => n + 1);
+        setStep(2);
       } else {
         setErrorMsg(err instanceof Error ? err.message : 'Unable to submit booking.');
       }
@@ -461,48 +468,27 @@ export function BookingWizard({
             </p>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label
-                htmlFor="booking-date-input"
-                className="block text-xs font-semibold text-[#0F2544] mb-1.5"
-              >
-                {t('bookingCard.preferredDateLabel')}
-              </label>
-              <input
-                id="booking-date-input"
-                type="date"
-                min={getTodayIso()}
-                value={appointmentDate}
-                onChange={(e) => setAppointmentDate(e.target.value)}
-                className="w-full rounded-xl border border-[#DCE7F3] px-3.5 py-2.5 text-sm text-[#0F2544] tabular-nums"
-              />
-              {ethDateLabel && (
-                <p className="text-xs text-[#1172B0] font-medium mt-1.5">{ethDateLabel}</p>
-              )}
-            </div>
-
-            <div>
-              <label
-                htmlFor="booking-doctor-select"
-                className="block text-xs font-semibold text-[#0F2544] mb-1.5"
-              >
-                Physician Preference (optional)
-              </label>
-              <select
-                id="booking-doctor-select"
-                value={doctorSlug}
-                onChange={(e) => setDoctorSlug(e.target.value)}
-                className="w-full rounded-xl border border-[#DCE7F3] bg-white px-3.5 py-2.5 text-sm text-[#0F2544]"
-              >
-                <option value="any">First Available Specialist</option>
-                {PLACEHOLDER_DOCTORS.map((doc) => (
-                  <option key={doc.id} value={doc.id}>
-                    {doc.name[lang]}
-                  </option>
-                ))}
-              </select>
-            </div>
+          <div>
+            <label
+              htmlFor="booking-date-input"
+              className="block text-xs font-semibold text-[#0F2544] mb-1.5"
+            >
+              {t('bookingCard.preferredDateLabel')}
+            </label>
+            <input
+              id="booking-date-input"
+              type="date"
+              min={getTodayIso()}
+              value={appointmentDate}
+              onChange={(e) => {
+                setErrorMsg('');
+                setAppointmentDate(e.target.value);
+              }}
+              className="w-full sm:max-w-xs rounded-xl border border-[#DCE7F3] px-3.5 py-2.5 text-sm text-[#0F2544] tabular-nums"
+            />
+            {ethDateLabel && (
+              <p className="text-xs text-[#1172B0] font-medium mt-1.5">{ethDateLabel}</p>
+            )}
           </div>
 
           <div>
@@ -515,21 +501,25 @@ export function BookingWizard({
               )}
             </div>
 
-            {isClosed ? (
+            {isClosed || slots.length === 0 ? (
               <div className="rounded-xl bg-[#F4F7FA] border border-[#DCE7F3] p-4 text-xs sm:text-sm text-[#0F2544]">
                 {closedReason || t('bookingCard.closedSlotNotice')}
               </div>
             ) : (
               <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
                 {slots.map((slot) => {
-                  const active = startTime === slot.time;
+                  const active = startTime === slot.time && slot.available;
                   return (
                     <button
                       key={slot.time}
                       type="button"
                       disabled={!slot.available}
-                      onClick={() => setStartTime(slot.time)}
-                      className={`py-2.5 px-2 rounded-xl border text-xs font-semibold tabular-nums transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      title={!slot.available ? 'Unavailable' : undefined}
+                      onClick={() => {
+                        setErrorMsg('');
+                        setStartTime(slot.time);
+                      }}
+                      className={`py-2.5 px-2 rounded-xl border text-xs font-semibold tabular-nums transition-all cursor-pointer disabled:opacity-40 disabled:bg-[#F4F7FA] disabled:line-through disabled:cursor-not-allowed ${
                         active
                           ? 'bg-[#1172B0] border-[#1172B0] text-white'
                           : 'bg-white border-[#DCE7F3] text-[#0F2544] hover:border-[#1172B0]'
@@ -554,8 +544,11 @@ export function BookingWizard({
             </button>
             <button
               type="button"
-              disabled={isClosed}
-              onClick={() => setStep(3)}
+              disabled={isClosed || !slots.some((s) => s.time === startTime && s.available)}
+              onClick={() => {
+                setErrorMsg('');
+                setStep(3);
+              }}
               className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#1172B0] hover:bg-[#0D5D91] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
             >
               <span>{t('bookingCard.nextBtn')}</span>
@@ -780,13 +773,25 @@ export function BookingWizard({
           </div>
 
           <div className="rounded-xl bg-[#F4F7FA] border border-[#DCE7F3] p-5 space-y-2.5 text-sm tabular-nums">
-            <div className="flex justify-between">
+            <div className="flex justify-between gap-4">
               <span className="text-[#575758]">Reference Code</span>
               <span className="font-bold text-[#0F2544]">{confirmed.reference_code}</span>
             </div>
-            <div className="flex justify-between">
-              <span className="text-[#575758]">Visit Window</span>
-              <span className="font-semibold text-[#0F2544]">
+            {(confirmed.doctor_name || confirmed.doctor_name_en) && (
+              <div className="flex justify-between gap-4">
+                <span className="text-[#575758]">{t('bookingCard.assignedDoctorLabel')}</span>
+                <span className="font-semibold text-[#0F2544] text-right">
+                  {lang === 'am'
+                    ? confirmed.doctor_name_am || confirmed.doctor_name || confirmed.doctor_name_en
+                    : lang === 'om'
+                      ? confirmed.doctor_name_om || confirmed.doctor_name || confirmed.doctor_name_en
+                      : confirmed.doctor_name_en || confirmed.doctor_name}
+                </span>
+              </div>
+            )}
+            <div className="flex justify-between gap-4">
+              <span className="text-[#575758]">{t('bookingCard.visitWindowLabel')}</span>
+              <span className="font-semibold text-[#0F2544] text-right">
                 {confirmed.appointment_date} · {confirmed.start_time.slice(0, 5)} (
                 {lang === 'am'
                   ? confirmed.ethiopian_date?.display_am
