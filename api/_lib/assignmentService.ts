@@ -89,6 +89,7 @@ export interface AvailabilityDataset {
   appointments: ActiveAppointmentRow[];
   excludeAppointmentId?: string;
   strategyOverride?: AssignmentStrategy;
+  ignoreMinNotice?: boolean;
   nowUtcMs?: number;
 }
 
@@ -432,7 +433,9 @@ export function evaluateServiceAvailability(dataset: AvailabilityDataset): Evalu
       if (dataset.excludeAppointmentId && appt.id === dataset.excludeAppointmentId) continue;
       if (appt.appointment_date !== dataset.dateIso) continue;
       if (appt.doctor_slug !== doc.slug) continue;
-      if (appt.status !== 'pending' && appt.status !== 'confirmed') continue;
+      if (appt.status !== 'pending' && appt.status !== 'confirmed' && appt.status !== 'checked_in') {
+        continue;
+      }
       const aStart = timeToMinutes(appt.start_time);
       let aEnd = timeToMinutes(appt.end_time);
       if (aEnd <= aStart) aEnd = aStart + 30;
@@ -474,7 +477,7 @@ export function evaluateServiceAvailability(dataset: AvailabilityDataset): Evalu
 
   const sortedStarts = Array.from(candidateStarts).sort((a, b) => a - b);
   const ranker = ASSIGNMENT_STRATEGIES[strategy] || ASSIGNMENT_STRATEGIES[DEFAULT_ASSIGNMENT_STRATEGY];
-  const minAllowedEatMs = nowEatMs + minNoticeMinutes * 60_000;
+  const minAllowedEatMs = dataset.ignoreMinNotice ? 0 : nowEatMs + minNoticeMinutes * 60_000;
 
   const evaluatedSlots: EvaluatedSlot[] = [];
 
@@ -482,8 +485,8 @@ export function evaluateServiceAvailability(dataset: AvailabilityDataset): Evalu
     const slotStr = minutesToTime(slotStartMin);
     const slotMs = slotEatMs(dataset.dateIso, slotStr);
 
-    // Hide past times and times inside minimum notice window
-    if (slotMs < minAllowedEatMs) {
+    // Hide past times and times inside minimum notice window (unless staff reassignment explicitly bypasses)
+    if (!dataset.ignoreMinNotice && slotMs < minAllowedEatMs) {
       continue;
     }
 
@@ -557,6 +560,7 @@ export async function loadAvailabilityDataset(
     preferredDoctorSlug?: string | null;
     excludeAppointmentId?: string;
     strategyOverride?: AssignmentStrategy;
+    ignoreMinNotice?: boolean;
     nowUtcMs?: number;
   },
 ): Promise<AvailabilityDataset> {
@@ -615,7 +619,7 @@ export async function loadAvailabilityDataset(
       .from('clinic_appointments')
       .select('id, doctor_slug, appointment_date, start_time, end_time, status')
       .eq('appointment_date', options.dateIso)
-      .in('status', ['pending', 'confirmed']),
+      .in('status', ['pending', 'confirmed', 'checked_in']),
   ]);
 
   const durationMinutes = Math.max(15, Number(serviceRes.data?.duration_minutes) || 30);
@@ -637,6 +641,7 @@ export async function loadAvailabilityDataset(
     appointments: (appointmentsRes.data || []) as ActiveAppointmentRow[],
     excludeAppointmentId: options.excludeAppointmentId,
     strategyOverride: options.strategyOverride,
+    ignoreMinNotice: options.ignoreMinNotice,
     nowUtcMs: options.nowUtcMs,
   };
 }
@@ -650,6 +655,7 @@ export async function getServiceAvailability(
     preferredDoctorSlug?: string | null;
     excludeAppointmentId?: string;
     strategyOverride?: AssignmentStrategy;
+    ignoreMinNotice?: boolean;
     nowUtcMs?: number;
   },
 ): Promise<EvaluatedAvailabilityResult> {
@@ -813,6 +819,97 @@ export async function pickDoctorForReschedule(
     endTime: addMinutesToTime(options.nextTime, availability.duration_minutes),
     assignedDoctor,
   };
+}
+
+export async function reassignAppointmentDoctor(
+  supabase: SupabaseClient,
+  options: {
+    appointmentId: string;
+    targetDoctorSlug?: string | null;
+    nowUtcMs?: number;
+  },
+): Promise<{
+  appointment: Record<string, unknown>;
+  assignedDoctor: DoctorRecord;
+}> {
+  const {data: current, error: fetchErr} = await supabase
+    .from('clinic_appointments')
+    .select('*')
+    .eq('id', options.appointmentId)
+    .maybeSingle();
+
+  if (fetchErr) throw new Error(fetchErr.message);
+  if (!current) throw new Error('Appointment not found.');
+
+  const dateIso = String(current.appointment_date);
+  const startTime = String(current.start_time).slice(0, 5);
+  const serviceSlug = current.service_slug ? String(current.service_slug) : null;
+  const specialtySlug = current.specialty_slug ? String(current.specialty_slug) : null;
+
+  const availability = await getServiceAvailability(supabase, {
+    dateIso,
+    serviceSlug,
+    specialtySlug,
+    preferredDoctorSlug: options.targetDoctorSlug || null,
+    excludeAppointmentId: String(current.id),
+    ignoreMinNotice: true,
+    nowUtcMs: options.nowUtcMs,
+  });
+
+  if (availability.is_closed) {
+    throw new SlotConflictError(availability.closed_reason || 'Clinic is closed on this date.');
+  }
+
+  const slot = availability.evaluated_slots.find((s) => s.time === startTime);
+  const currentDocSlug = current.doctor_slug ? String(current.doctor_slug) : null;
+  const freeDoctors = (slot?.free_doctor_slugs || []).filter((slug) => slug !== currentDocSlug);
+
+  if (freeDoctors.length === 0) {
+    throw new SlotConflictError(
+      'No other free qualified doctor is available at that time to take this appointment.',
+    );
+  }
+
+  const doctorBySlug = new Map(availability.qualified_doctors.map((d) => [d.slug, d]));
+
+  for (const candidateSlug of freeDoctors) {
+    const {data: updated, error: updateErr} = await supabase
+      .from('clinic_appointments')
+      .update({doctor_slug: candidateSlug})
+      .eq('id', current.id)
+      .select('*')
+      .single();
+
+    if (updateErr) {
+      if (
+        updateErr.code === '23P01' ||
+        String(updateErr.message).includes('excl_clinic_appointments')
+      ) {
+        continue;
+      }
+      throw new Error(updateErr.message);
+    }
+
+    const assignedDoctor = doctorBySlug.get(candidateSlug) || {
+      slug: candidateSlug,
+      full_name_en: candidateSlug,
+      full_name_am: candidateSlug,
+      full_name_om: candidateSlug,
+      role_en: 'Physician',
+      specialty_slug: specialtySlug,
+      display_order: 0,
+      is_active: true,
+    };
+
+    return {
+      appointment: updated as Record<string, unknown>,
+      assignedDoctor,
+    };
+  }
+
+  throw new SlotConflictError(
+    'No other free qualified doctor could be assigned without overlapping.',
+  );
 }
 
 export async function checkCancellationCutoff(
