@@ -335,3 +335,42 @@ export async function notifyTelegramBooking(
 
   await Promise.allSettled(tasks);
 }
+
+export async function notifyTelegramReassignment(
+  row: Record<string, unknown>,
+  doctorInfo?: Partial<DoctorDisplayInfo> | null,
+): Promise<boolean> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const patientChatId = String(row.telegram_chat_id || '').trim();
+  if (!botToken || !patientChatId) return false;
+
+  const lang = String(row.preferred_language || 'en');
+  const startTime = String(row.start_time || '').slice(0, 5);
+  const doctorDisplay =
+    pickLocalizedDoctorName(doctorInfo, lang) ||
+    doctorInfo?.full_name_en ||
+    (row.doctor_slug ? String(row.doctor_slug) : '');
+
+  const doctorLineAm = doctorDisplay ? `\n👨‍⚕️ አዲስ ሀኪም: ${doctorDisplay}` : '';
+  const doctorLineOm = doctorDisplay ? `\n👨‍⚕️ Hakiima Haaraa: ${doctorDisplay}` : '';
+  const doctorLineEn = doctorDisplay ? `\n👨‍⚕️ Assigned Doctor: ${doctorDisplay}` : '';
+
+  const msg =
+    lang === 'am'
+      ? `ℹ️ *የቀጠሮ ሀኪም ተዘምኗል*\nመለያ: \`${row.reference_code}\`${doctorLineAm}\n📅 ቀን: ${row.appointment_date} · ${startTime}\n📍 ቡልጋሪያ አካባቢ፣ ከቅዱስ ሚካኤል ቤተክርስቲያን ጎን`
+      : lang === 'om'
+        ? `ℹ️ *Hakiimni Beellamaa Haaromfameera*\nWabii: \`${row.reference_code}\`${doctorLineOm}\n📅 Guyyaa: ${row.appointment_date} · ${startTime}\n📍 Naannoo Bulgaariyaa, cinaa Bataskaana Qiddus Mikaa’el`
+        : `ℹ️ *Doctor Assignment Updated*\nRef: \`${row.reference_code}\`${doctorLineEn}\n📅 Date: ${row.appointment_date} · ${startTime}\n📍 Bulgaria area, next to St. Michael Church`;
+
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({chat_id: patientChatId, text: msg, parse_mode: 'Markdown'}),
+    });
+    const data = (await resp.json()) as {ok?: boolean};
+    return Boolean(data.ok);
+  } catch {
+    return false;
+  }
+}
