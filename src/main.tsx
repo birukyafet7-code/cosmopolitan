@@ -4,7 +4,10 @@ import App from './App.tsx';
 import './index.css';
 
 const rootEl = document.getElementById('root')!;
+const isPrerenderedLandingPath =
+  typeof window !== 'undefined' && window.location.pathname === '/';
 const hasPrerenderedContent =
+  isPrerenderedLandingPath &&
   rootEl.firstElementChild !== null &&
   !rootEl.innerHTML.trim().startsWith('<!--app-html-->');
 
