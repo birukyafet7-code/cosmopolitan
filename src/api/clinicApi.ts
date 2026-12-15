@@ -15,6 +15,9 @@ export interface AvailabilityResponse {
   ethiopian_date: EthiopianDateInfo;
   is_closed: boolean;
   closed_reason: string;
+  service_slug?: string | null;
+  duration_minutes?: number;
+  min_notice_minutes?: number;
   slots: AvailabilitySlot[];
 }
 
@@ -38,7 +41,7 @@ export interface CreateAppointmentPayload {
 export interface AppointmentDetail {
   reference_code: string;
   booking_type: 'consultation' | 'lab' | 'visa';
-  status: 'pending' | 'confirmed' | 'completed' | 'cancelled' | 'no_show';
+  status: 'pending' | 'confirmed' | 'checked_in' | 'completed' | 'cancelled' | 'no_show';
   appointment_date: string;
   ethiopian_date: EthiopianDateInfo | null;
   start_time: string;
@@ -48,6 +51,10 @@ export interface AppointmentDetail {
   service_slug: string | null;
   specialty_slug: string | null;
   doctor_slug: string | null;
+  doctor_name?: string | null;
+  doctor_name_en?: string | null;
+  doctor_name_am?: string | null;
+  doctor_name_om?: string | null;
   notes: string;
   created_at: string;
   manage_token?: string;
@@ -129,13 +136,45 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export async function fetchAvailability(
   dateIso: string,
-  doctorSlug = 'any',
+  options?: {
+    serviceSlug?: string | null;
+    specialtySlug?: string | null;
+    doctorSlug?: string | null;
+  },
 ): Promise<AvailabilityResponse> {
   const params = new URLSearchParams({date: dateIso});
-  if (doctorSlug && doctorSlug !== 'any') {
-    params.set('doctor_slug', doctorSlug);
+  if (options?.serviceSlug) {
+    params.set('service_slug', options.serviceSlug);
+  }
+  if (options?.specialtySlug) {
+    params.set('specialty_slug', options.specialtySlug);
+  }
+  if (options?.doctorSlug && options.doctorSlug !== 'any') {
+    params.set('doctor_slug', options.doctorSlug);
   }
   return apiFetch<AvailabilityResponse>(`/api/v1/availability?${params.toString()}`);
+}
+
+export async function reassignAppointmentStaffApi(
+  accessToken: string,
+  appointmentId: string,
+  targetDoctorSlug?: string,
+): Promise<{
+  appointment: AppointmentDetail;
+  assigned_doctor_name: string;
+  notified: boolean;
+}> {
+  return apiFetch('/api/v1/admin-actions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      action: 'reassign',
+      appointment_id: appointmentId,
+      ...(targetDoctorSlug ? {target_doctor_slug: targetDoctorSlug} : {}),
+    }),
+  });
 }
 
 export async function createAppointmentApi(
