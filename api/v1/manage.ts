@@ -9,6 +9,9 @@ import {
   isValidIsoDate,
   isValidTimeSlot,
   normalizeEthiopianPhone,
+  notifyTelegramCancellation,
+  notifyTelegramReschedule,
+  resolvePatientChatId,
   serializeAppointment,
 } from '../_lib/clinicLogic.js';
 import {
@@ -107,6 +110,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         nextTime,
       });
 
+      const resolvedChatId = await resolvePatientChatId(appointment, supabase);
+
       const {data: updated, error: updateErr} = await supabase
         .from('clinic_appointments')
         .update({
@@ -116,6 +121,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
           end_time: endTime,
           reminder_24h_sent: false,
           reminder_2h_sent: false,
+          ...(resolvedChatId && !appointment.telegram_chat_id
+            ? {telegram_chat_id: resolvedChatId}
+            : {}),
         })
         .eq('id', appointment.id)
         .select('*')
@@ -130,6 +138,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         }
         return res.status(400).json({detail: updateErr.message});
       }
+
+      await notifyTelegramReschedule(updated as Record<string, unknown>, assignedDoctor, 'patient');
 
       return res
         .status(200)
@@ -162,18 +172,26 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       const nextNotes = reason
         ? [existingNotes, `Cancel reason: ${reason}`].filter(Boolean).join(' | ')
         : existingNotes;
+      const resolvedChatId = await resolvePatientChatId(appointment, supabase);
 
       const {data: updated, error: cancelErr} = await supabase
         .from('clinic_appointments')
         .update({
           status: 'cancelled',
           notes: nextNotes,
+          ...(resolvedChatId && !appointment.telegram_chat_id
+            ? {telegram_chat_id: resolvedChatId}
+            : {}),
         })
         .eq('id', appointment.id)
         .select('*')
         .single();
 
       if (cancelErr) return res.status(400).json({detail: cancelErr.message});
+      await notifyTelegramCancellation(updated as Record<string, unknown>, reason, {
+        actor: 'patient',
+        notifyStaff: true,
+      });
       return res
         .status(200)
         .json(serializeAppointment(updated as Record<string, unknown>, undefined, currentDoctorInfo));
