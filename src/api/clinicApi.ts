@@ -21,6 +21,36 @@ export interface AvailabilityResponse {
   slots: AvailabilitySlot[];
 }
 
+export interface BookableServiceItem {
+  slug: string;
+  category: 'consultation' | 'lab' | 'visa' | 'imaging' | string;
+  title_en: string;
+  title_am: string;
+  title_om: string;
+  summary_en: string;
+  summary_am: string;
+  summary_om: string;
+  duration_minutes: number;
+  price?: number | null;
+  confirm_note?: string;
+  display_order: number;
+  is_active: boolean;
+  bookable_doctor_count?: number;
+}
+
+export interface BookableCatalogResponse {
+  services: BookableServiceItem[];
+  specialties: Array<{
+    slug: string;
+    name_en: string;
+    name_am: string;
+    name_om: string;
+    focus_en: string;
+    focus_am: string;
+    focus_om: string;
+  }>;
+}
+
 export interface CreateAppointmentPayload {
   booking_type: 'consultation' | 'lab' | 'visa';
   service_slug?: string;
@@ -82,10 +112,44 @@ export class ApiUnavailableError extends Error {
 
 export class ApiValidationError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  data?: Record<string, unknown> | null;
+  constructor(message: string, status: number, data?: Record<string, unknown> | null) {
     super(message);
     this.name = 'ApiValidationError';
     this.status = status;
+    this.data = data;
+  }
+}
+
+export interface AffectedAppointmentItem {
+  id: string;
+  reference_code: string;
+  appointment_date: string;
+  start_time: string;
+  end_time: string;
+  status: string;
+  patient_name: string;
+  patient_phone: string;
+  service_slug: string | null;
+  specialty_slug: string | null;
+  doctor_slug: string | null;
+}
+
+export class AdminBlockConflictError extends Error {
+  readonly status = 409;
+  readonly targetType: 'service' | 'doctor' | 'assignment';
+  readonly affectedCount: number;
+  readonly affectedAppointments: AffectedAppointmentItem[];
+  constructor(
+    message: string,
+    targetType: 'service' | 'doctor' | 'assignment',
+    affectedAppointments: AffectedAppointmentItem[],
+  ) {
+    super(message);
+    this.name = 'AdminBlockConflictError';
+    this.targetType = targetType;
+    this.affectedAppointments = affectedAppointments;
+    this.affectedCount = affectedAppointments.length;
   }
 }
 
@@ -125,9 +189,22 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     if (resp.status === 503 && String(detail).includes('SUPABASE_')) {
       throw new ApiUnavailableError(String(detail));
     }
+    if (
+      resp.status === 409 &&
+      data &&
+      data.code === 'AFFECTED_APPOINTMENTS' &&
+      Array.isArray(data.affected_appointments)
+    ) {
+      throw new AdminBlockConflictError(
+        typeof detail === 'string' ? detail : 'Upcoming appointments are affected.',
+        (data.target_type as 'service' | 'doctor' | 'assignment') || 'doctor',
+        data.affected_appointments as AffectedAppointmentItem[],
+      );
+    }
     throw new ApiValidationError(
       typeof detail === 'string' ? detail : JSON.stringify(detail),
       resp.status,
+      (data as Record<string, unknown> | null) || null,
     );
   }
 
@@ -155,6 +232,23 @@ export async function fetchAvailability(
   return apiFetch<AvailabilityResponse>(`/api/v1/availability?${params.toString()}`);
 }
 
+export async function fetchBookableCatalog(): Promise<BookableCatalogResponse> {
+  return apiFetch<BookableCatalogResponse>('/api/v1/availability?mode=catalog');
+}
+
+export async function callAdminActionApi<T = Record<string, unknown>>(
+  accessToken: string,
+  payload: Record<string, unknown>,
+): Promise<T> {
+  return apiFetch<T>('/api/v1/admin-actions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function reassignAppointmentStaffApi(
   accessToken: string,
   appointmentId: string,
@@ -164,16 +258,10 @@ export async function reassignAppointmentStaffApi(
   assigned_doctor_name: string;
   notified: boolean;
 }> {
-  return apiFetch('/api/v1/admin-actions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-    body: JSON.stringify({
-      action: 'reassign',
-      appointment_id: appointmentId,
-      ...(targetDoctorSlug ? {target_doctor_slug: targetDoctorSlug} : {}),
-    }),
+  return callAdminActionApi(accessToken, {
+    action: 'reassign',
+    appointment_id: appointmentId,
+    ...(targetDoctorSlug ? {target_doctor_slug: targetDoctorSlug} : {}),
   });
 }
 
