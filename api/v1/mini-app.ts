@@ -1,6 +1,10 @@
 import {
-  addMinutesToTime,
-  computeAvailability,
+  checkCancellationCutoff,
+  pickDoctorForReschedule,
+  SlotConflictError,
+} from '../_lib/assignmentService.js';
+import {
+  fetchDoctorDisplayMap,
   isValidIsoDate,
   isValidTimeSlot,
   serializeAppointment,
@@ -37,10 +41,22 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         .order('appointment_date', {ascending: false})
         .limit(20);
 
+      const apptList = (rows || []) as Array<Record<string, unknown>>;
+      const doctorMap = await fetchDoctorDisplayMap(
+        supabase,
+        apptList.map((r) => (r.doctor_slug ? String(r.doctor_slug) : null)),
+      );
+
       return res.status(200).json({
         verified: true,
         user: tgUser,
-        appointments: (rows || []).map((r) => serializeAppointment(r as Record<string, unknown>)),
+        appointments: apptList.map((r) =>
+          serializeAppointment(
+            r,
+            undefined,
+            r.doctor_slug ? doctorMap.get(String(r.doctor_slug)) || null : null,
+          ),
+        ),
       });
     }
 
@@ -58,8 +74,19 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         .order('appointment_date', {ascending: false})
         .limit(20);
       if (error) return res.status(400).json({detail: error.message});
+      const apptList = (rows || []) as Array<Record<string, unknown>>;
+      const doctorMap = await fetchDoctorDisplayMap(
+        supabase,
+        apptList.map((r) => (r.doctor_slug ? String(r.doctor_slug) : null)),
+      );
       return res.status(200).json({
-        appointments: (rows || []).map((r) => serializeAppointment(r as Record<string, unknown>)),
+        appointments: apptList.map((r) =>
+          serializeAppointment(
+            r,
+            undefined,
+            r.doctor_slug ? doctorMap.get(String(r.doctor_slug)) || null : null,
+          ),
+        ),
       });
     }
 
@@ -78,7 +105,17 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       return res.status(404).json({detail: 'Appointment not found for this Telegram account.'});
     }
 
+    const currentDoctorSlug = appointment.doctor_slug ? String(appointment.doctor_slug) : null;
+    const doctorMap = await fetchDoctorDisplayMap(supabase, [currentDoctorSlug]);
+    const currentDoctorInfo = currentDoctorSlug ? doctorMap.get(currentDoctorSlug) || null : null;
+
     if (req.method === 'PATCH') {
+      if (appointment.status === 'cancelled' || appointment.status === 'completed') {
+        return res
+          .status(400)
+          .json({detail: `Cannot reschedule an appointment that is ${appointment.status}.`});
+      }
+
       const body = parseJsonBody<{appointment_date?: string; start_time?: string}>(req);
       const nextDate = String(body.appointment_date || '').trim();
       const nextTime = String(body.start_time || '').trim().slice(0, 5);
@@ -86,31 +123,67 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         return res.status(400).json({detail: 'Invalid date or time slot.'});
       }
 
-      const availability = await computeAvailability(
-        supabase,
+      const {
+        doctorSlug: nextDoctorSlug,
+        endTime,
+        assignedDoctor,
+      } = await pickDoctorForReschedule(supabase, {
+        appointmentId: String(appointment.id),
+        serviceSlug: appointment.service_slug ? String(appointment.service_slug) : null,
+        specialtySlug: appointment.specialty_slug ? String(appointment.specialty_slug) : null,
+        currentDoctorSlug,
         nextDate,
-        String(appointment.doctor_slug || 'any'),
-      );
-      const slot = availability.slots.find((s) => s.time === nextTime);
-      if (availability.is_closed || !slot || !slot.available) {
-        return res.status(409).json({detail: 'Selected slot is unavailable.'});
-      }
+        nextTime,
+      });
 
       const {data: updated, error} = await supabase
         .from('clinic_appointments')
         .update({
+          doctor_slug: nextDoctorSlug,
           appointment_date: nextDate,
           start_time: nextTime,
-          end_time: addMinutesToTime(nextTime, 30),
+          end_time: endTime,
+          reminder_24h_sent: false,
+          reminder_2h_sent: false,
         })
         .eq('id', appointment.id)
         .select('*')
         .single();
-      if (error) return res.status(400).json({detail: error.message});
-      return res.status(200).json(serializeAppointment(updated as Record<string, unknown>));
+
+      if (error) {
+        if (error.code === '23P01' || String(error.message).includes('excl_clinic_appointments')) {
+          return res.status(409).json({
+            detail: 'Selected slot was just taken. Please pick another time.',
+            code: 'SLOT_UNAVAILABLE',
+          });
+        }
+        return res.status(400).json({detail: error.message});
+      }
+      return res
+        .status(200)
+        .json(serializeAppointment(updated as Record<string, unknown>, undefined, assignedDoctor));
     }
 
     if (req.method === 'POST' && mode === 'cancel') {
+      if (appointment.status === 'cancelled') {
+        return res.status(200).json(serializeAppointment(appointment, undefined, currentDoctorInfo));
+      }
+      if (appointment.status === 'completed') {
+        return res.status(400).json({detail: 'Completed appointments cannot be cancelled.'});
+      }
+
+      const cutoff = await checkCancellationCutoff(supabase, {
+        appointment_date: String(appointment.appointment_date),
+        start_time: String(appointment.start_time),
+      });
+      if (!cutoff.allowed) {
+        return res.status(409).json({
+          detail: cutoff.message,
+          code: 'CANCEL_CUTOFF_PASSED',
+          cutoff_minutes: cutoff.cutoffMinutes,
+        });
+      }
+
       const body = parseJsonBody<{reason?: string}>(req);
       const reason = String(body.reason || '').trim().slice(0, 200);
       const {data: updated, error} = await supabase
@@ -123,11 +196,19 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         .select('*')
         .single();
       if (error) return res.status(400).json({detail: error.message});
-      return res.status(200).json(serializeAppointment(updated as Record<string, unknown>));
+      return res
+        .status(200)
+        .json(serializeAppointment(updated as Record<string, unknown>, undefined, currentDoctorInfo));
     }
 
     return res.status(405).json({detail: 'Method not allowed'});
   } catch (err) {
+    if (err instanceof SlotConflictError) {
+      return res.status(409).json({
+        detail: err.message,
+        code: err.code,
+      });
+    }
     return res.status(503).json({
       detail: err instanceof Error ? err.message : 'Mini App service unavailable',
     });
