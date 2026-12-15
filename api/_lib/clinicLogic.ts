@@ -374,3 +374,39 @@ export async function notifyTelegramReassignment(
     return false;
   }
 }
+
+export async function notifyTelegramCancellation(
+  row: Record<string, unknown>,
+  reason?: string,
+): Promise<boolean> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const patientChatId = String(row.telegram_chat_id || '').trim();
+  if (!botToken || !patientChatId) return false;
+
+  const lang = String(row.preferred_language || 'en');
+  const startTime = String(row.start_time || '').slice(0, 5);
+  const cleanReason = (reason || '').trim();
+  const reasonLineEn = cleanReason ? `\nReason: ${cleanReason}` : '';
+  const reasonLineAm = cleanReason ? `\nምክንያት: ${cleanReason}` : '';
+  const reasonLineOm = cleanReason ? `\nSababa: ${cleanReason}` : '';
+
+  const msg =
+    lang === 'am'
+      ? `❌ *ቀጠሮዎ ተሰርዟል*\nመለያ: \`${row.reference_code}\`\n📅 ቀን: ${row.appointment_date} · ${startTime}${reasonLineAm}\nአዲስ ቀጠሮ ለመያዝ /book ይጠቀሙ ወይም +251 91 127 7655 ይደውሉ።`
+      : lang === 'om'
+        ? `❌ *Beellamni Keessan Haqameera*\nWabii: \`${row.reference_code}\`\n📅 Guyyaa: ${row.appointment_date} · ${startTime}${reasonLineOm}\nBeellama haaraa qabachuuf /book fayyadamaa ykn +251 91 127 7655 irratti bilbilaa.`
+        : `❌ *Appointment Cancelled*\nRef: \`${row.reference_code}\`\n📅 Date: ${row.appointment_date} · ${startTime}${reasonLineEn}\nPlease book another time via /book or call reception at +251 91 127 7655.`;
+
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({chat_id: patientChatId, text: msg, parse_mode: 'Markdown'}),
+    });
+    const data = (await resp.json()) as {ok?: boolean};
+    return Boolean(data.ok);
+  } catch {
+    return false;
+  }
+}
+
