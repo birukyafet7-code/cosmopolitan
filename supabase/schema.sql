@@ -144,7 +144,7 @@ CREATE TABLE IF NOT EXISTS public.clinic_appointments (
   appointment_date date NOT NULL,
   start_time text NOT NULL,
   end_time text NOT NULL,
-  status text NOT NULL DEFAULT 'confirmed' CHECK (status IN ('pending', 'confirmed', 'completed', 'cancelled', 'no_show')),
+  status text NOT NULL DEFAULT 'confirmed' CHECK (status IN ('pending', 'confirmed', 'checked_in', 'completed', 'cancelled', 'no_show')),
   patient_name text NOT NULL,
   patient_phone text NOT NULL,
   patient_email text NOT NULL DEFAULT '',
@@ -228,7 +228,7 @@ BEGIN
         doctor_slug WITH =,
         public.clinic_appt_tsrange(appointment_date, start_time, end_time) WITH &&
       )
-      WHERE (doctor_slug IS NOT NULL AND status IN ('pending', 'confirmed'));
+      WHERE (doctor_slug IS NOT NULL AND status IN ('pending', 'confirmed', 'checked_in'));
   END IF;
 END
 $$;
@@ -309,7 +309,7 @@ BEGIN
     FROM public.clinic_appointments a
     WHERE a.doctor_slug = p_doctor_slug
       AND a.appointment_date = p_appointment_date
-      AND a.status IN ('pending', 'confirmed')
+      AND a.status IN ('pending', 'confirmed', 'checked_in')
       AND public.clinic_appt_tsrange(a.appointment_date, a.start_time, a.end_time) && v_req_range
   ) THEN
     RAISE EXCEPTION 'SLOT_UNAVAILABLE';
